@@ -3,6 +3,7 @@ pub mod clocks;
 pub mod mmio_device;
 pub mod peripherals;
 pub mod ppb;
+mod usb_timers;
 
 use std::collections::HashMap;
 use std::io::Write;
