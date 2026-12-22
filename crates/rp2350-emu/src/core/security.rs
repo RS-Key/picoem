@@ -7,6 +7,12 @@ const SFSR_INVEP: u32 = 1;
 const SFSR_AUVIOL: u32 = 1 << 3;
 const SFSR_SFARVALID: u32 = 1 << 6;
 
+// RBAR and RLAR resolve addresses in 32-byte blocks. The architectural
+// execute-never boundary at 0x4000_0000 is also block aligned.
+fn same_mpu_block(first: u32, last: u32) -> bool {
+    first >> 5 == last >> 5
+}
+
 impl CortexM33 {
     pub(crate) fn security_fault(&mut self, addr: u32, cause: u32) -> bool {
         self.ppb.sfsr |= cause;
@@ -22,6 +28,9 @@ impl CortexM33 {
         let Some(end) = addr.checked_add(size - 1) else {
             return self.security_fault(addr, SFSR_AUVIOL);
         };
+        if self.secure && same_mpu_block(addr, end) {
+            return self.check_mpu(addr, write, false);
+        }
         for address in [addr, end] {
             if !self.secure && !self.security_attribution(address).ns {
                 return self.security_fault(address, SFSR_AUVIOL);
@@ -53,7 +62,8 @@ impl CortexM33 {
                 return self.security_fault(addr, SFSR_INVEP);
             }
         }
-        self.check_mpu(addr, false, true) && self.check_mpu(end, false, true)
+        self.check_mpu(addr, false, true)
+            && (same_mpu_block(addr, end) || self.check_mpu(end, false, true))
     }
 
     fn check_mpu(&mut self, addr: u32, write: bool, execute: bool) -> bool {

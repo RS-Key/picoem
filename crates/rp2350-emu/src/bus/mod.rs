@@ -3773,8 +3773,7 @@ impl CoreBus for Bus {
         let policy = &mut self.accessctrl;
         let access = accessctrl::Access::core(core, secure, privileged);
         policy.contexts[core as usize] = policy.effective(access);
-        if !policy.permitted(addr, access) || !policy.permitted(addr.wrapping_add(size - 1), access)
-        {
+        if !policy.permitted_span(addr, addr.wrapping_add(size - 1), access) {
             self.atomics.set_bus_fault(core as usize, addr);
             return false;
         }

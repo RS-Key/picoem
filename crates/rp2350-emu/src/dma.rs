@@ -1068,7 +1068,7 @@ impl Dma {
         };
         let access = self.security.channel_access(channel);
         let ctrl = &bus.accessctrl;
-        if !ctrl.permitted(addr, access) || !ctrl.permitted(end, access) {
+        if !ctrl.permitted_span(addr, end, access) {
             return false;
         }
         !Self::is_dma_aperture(addr)

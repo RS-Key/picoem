@@ -1210,8 +1210,7 @@ impl CoreBus for WorkerBus {
         let mut policy = self.shared.accessctrl.lock().unwrap();
         let access = crate::bus::accessctrl::Access::core(core, secure, privileged);
         policy.contexts[core as usize] = policy.effective(access);
-        if !policy.permitted(addr, access) || !policy.permitted(addr.wrapping_add(size - 1), access)
-        {
+        if !policy.permitted_span(addr, addr.wrapping_add(size - 1), access) {
             self.shared.atomics.set_bus_fault(core as usize, addr);
             return false;
         }

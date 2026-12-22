@@ -181,6 +181,14 @@ impl AccessCtrl {
         permissions & 2 != 0 && (privileged || permissions & 1 != 0)
     }
 
+    // ACCESSCTRL targets and SIO assignments are word aligned. A transfer
+    // crossing a word can hit a different bank even in contiguous SRAM.
+    #[inline]
+    pub fn permitted_span(&self, first: u32, last: u32, access: Access) -> bool {
+        self.permitted(first, access) && (first >> 2 == last >> 2 || self.permitted(last, access))
+    }
+
+    #[inline]
     pub fn permitted(&self, addr: u32, access: Access) -> bool {
         let access = self.effective(access);
         if addr >> 28 == 0xd {
@@ -221,6 +229,7 @@ impl AccessCtrl {
     }
 }
 
+#[inline]
 fn target_register(addr: u32) -> Option<u32> {
     if let Some(bank) = bank_for_address(addr) {
         return Some(0x1c + u32::from(bank) * 4);

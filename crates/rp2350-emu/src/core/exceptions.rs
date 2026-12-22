@@ -953,6 +953,7 @@ impl CortexM33 {
     /// region that matches wins (the bootrom's MPU self-test relies on
     /// it). No match: the default memory map for privileged code when
     /// PRIVDEFENA is set, no access otherwise; MPU off: the default map.
+    #[inline]
     pub(crate) fn mpu_access(
         &self,
         addr: u32,

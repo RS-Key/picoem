@@ -146,6 +146,45 @@ fn a_nonsecure_span_crossing_the_sau_boundary_is_refused() {
 }
 
 #[test]
+fn crossing_an_sram_word_checks_both_accessctrl_banks() {
+    let (_, mut bus) = machine(0x2042);
+    // Bank 0 permits Core0. Bank 1 only permits the debugger.
+    bus.write32(0x4006_001c, 0xacce_0018, 0);
+    bus.write32(0x4006_0020, 0xacce_0088, 0);
+    assert!(bus.begin_access(NS_DATA, 4, 0, true, true));
+    bus.end_access(0);
+    assert!(!bus.begin_access(NS_DATA + 3, 2, 0, true, true));
+    assert_eq!(bus.bus_fault_addr(0), NS_DATA + 3);
+    bus.end_access(0);
+}
+
+#[test]
+fn last_byte_still_selects_its_own_mpu_region() {
+    let mut secure = CortexM33::for_test(0);
+    secure.ppb.mpu_ctrl = 5;
+    secure.ppb.mpu_regions[0] = ((SECRET + 32) | (3 << 1), (SECRET + 63) | 1);
+    assert!(secure.check_data_access(SECRET + 28, 4, true));
+    assert!(!secure.check_data_access(SECRET + 29, 4, true));
+    assert_eq!(secure.ppb.mmfar, SECRET + 32);
+
+    let (mut cpu, mut bus) = machine(0x2042);
+    cpu.ppb.ns.mpu_ctrl = 5;
+    cpu.ppb.ns.mpu_regions[0] = ((NS_CODE + 32) | 1, (NS_CODE + 63) | 1);
+    assert!(cpu.check_fetch(NS_CODE + 28, 4, &mut bus));
+    assert!(!cpu.check_fetch(NS_CODE + 30, 4, &mut bus));
+    assert_eq!(cpu.ppb.ns.mmfar, NS_CODE + 33);
+    assert_ne!(cpu.ppb.ns.cfsr & 1, 0);
+
+    let (mut cpu, _) = machine(0x2042);
+    cpu.ppb.ns.mpu_ctrl = 5;
+    cpu.ppb.ns.mpu_regions[0] = ((NS_DATA + 32) | (3 << 1), (NS_DATA + 63) | 1);
+    assert!(cpu.check_data_access(NS_DATA + 28, 4, true));
+    assert!(!cpu.check_data_access(NS_DATA + 29, 4, true));
+    assert_eq!(cpu.ppb.ns.mmfar, NS_DATA + 32);
+    assert_ne!(cpu.ppb.ns.cfsr & 2, 0);
+}
+
+#[test]
 fn nonsecure_mpu_denies_ro_writes_and_xn_fetches() {
     let (mut cpu, mut bus) = machine(0x6008);
     cpu.ppb.ns.mpu_ctrl = 5;
