@@ -7,8 +7,8 @@ mod usb_timers;
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 
 use tracing::debug;
 
@@ -291,7 +291,8 @@ pub(crate) fn reset_bit_for_base(base: u32) -> Option<u8> {
 /// Phase 1: flat memory, single-cycle access everywhere.
 /// Phase 2 adds AHB5 arbitration, APB bridge latency, bus contention.
 pub struct Bus {
-    pub(crate) accessctrl: Arc<Mutex<accessctrl::AccessCtrl>>,
+    // Only the threaded runner shares this policy between workers.
+    pub(crate) accessctrl: accessctrl::AccessCtrl,
     pub memory: Memory,
     /// Total cycles of the most recent bus access (for testing/debug).
     pub(crate) last_access_cycles: u32,
@@ -626,7 +627,7 @@ impl Bus {
             pwm: PwmRegs::new(IRQ_PWM_IRQ_WRAP_0, IRQ_PWM_IRQ_WRAP_1),
             io_bank0: IoBank0Regs::new(),
             pads_bank0: PadsBank0Regs::new(),
-            accessctrl: Arc::new(Mutex::new(accessctrl::AccessCtrl::default())),
+            accessctrl: accessctrl::AccessCtrl::default(),
             dma: Dma::new(),
             atomics,
             syscfg: SysCfg::new(),
@@ -913,7 +914,7 @@ impl Bus {
     fn sio_read32(&mut self, addr: u32, core: u8) -> u32 {
         let offset = addr & 0xfff;
         let (ns, mask, peri) = {
-            let ctrl = self.accessctrl.lock().unwrap();
+            let ctrl = &self.accessctrl;
             (
                 ctrl.sio_nonsecure(addr, ctrl.contexts[core as usize]),
                 ctrl.gpio_mask(addr, core, offset == 8 || offset & 4 != 0),
@@ -945,7 +946,7 @@ impl Bus {
     fn sio_write32(&mut self, addr: u32, val: u32, core: u8) {
         let offset = addr & 0xfff;
         let (ns, mask) = {
-            let ctrl = self.accessctrl.lock().unwrap();
+            let ctrl = &self.accessctrl;
             (
                 ctrl.sio_nonsecure(addr, ctrl.contexts[core as usize]),
                 ctrl.gpio_mask(addr, core, offset & 4 != 0),
@@ -966,7 +967,7 @@ impl Bus {
                 _ => unreachable!(),
             }
         } else if offset == 0x190 {
-            self.accessctrl.lock().unwrap().peri_nonsec[core as usize] = val & 0x23;
+            self.accessctrl.peri_nonsec[core as usize] = val & 0x23;
         } else {
             let sio = if ns { &mut self.sio_ns } else { &mut self.sio };
             sio.write32(offset, val, core as usize);
@@ -1718,7 +1719,7 @@ impl Bus {
         }
 
         if accessctrl::AccessCtrl::owns(addr) {
-            return (self.accessctrl.lock().unwrap().read(addr) >> ((addr & 3) * 8)) as u8;
+            return (self.accessctrl.read(addr) >> ((addr & 3) * 8)) as u8;
         }
         let addr = canon_oracle_addr(addr);
         let region = addr >> 28;
@@ -1918,7 +1919,7 @@ impl Bus {
 
     pub fn write8(&mut self, addr: u32, val: u8, core: u8) {
         if addr.wrapping_sub(DMA_BASE) < 0x4000 {
-            let access = self.accessctrl.lock().unwrap().contexts[core as usize];
+            let access = self.accessctrl.contexts[core as usize];
             let shift = (addr & 3) * 8;
             if self
                 .dma
@@ -1937,7 +1938,7 @@ impl Bus {
         }
 
         if accessctrl::AccessCtrl::owns(addr) {
-            let mut policy = self.accessctrl.lock().unwrap();
+            let policy = &mut self.accessctrl;
             let access = policy.contexts[core as usize];
             if policy.write(addr, u32::from(val) * 0x0101_0101, access)
                 == accessctrl::Write::BusError
@@ -2497,7 +2498,7 @@ impl Bus {
         }
 
         if accessctrl::AccessCtrl::owns(addr) {
-            return (self.accessctrl.lock().unwrap().read(addr) >> ((addr & 2) * 8)) as u16;
+            return (self.accessctrl.read(addr) >> ((addr & 2) * 8)) as u16;
         }
         let addr = canon_oracle_addr(addr);
         // Phase 0b.1 Commit B: PPB addresses route through
@@ -2707,7 +2708,7 @@ impl Bus {
 
     pub fn write16(&mut self, addr: u32, val: u16, core: u8) {
         if addr.wrapping_sub(DMA_BASE) < 0x4000 {
-            let access = self.accessctrl.lock().unwrap().contexts[core as usize];
+            let access = self.accessctrl.contexts[core as usize];
             let shift = (addr & 2) * 8;
             if self
                 .dma
@@ -2726,7 +2727,7 @@ impl Bus {
         }
 
         if accessctrl::AccessCtrl::owns(addr) {
-            let mut policy = self.accessctrl.lock().unwrap();
+            let policy = &mut self.accessctrl;
             let access = policy.contexts[core as usize];
             if policy.write(addr, u32::from(val) * 0x0001_0001, access)
                 == accessctrl::Write::BusError
@@ -3223,7 +3224,7 @@ impl Bus {
 
     pub fn read32(&mut self, addr: u32, core: u8) -> u32 {
         if accessctrl::AccessCtrl::owns(addr) {
-            return self.accessctrl.lock().unwrap().read(addr);
+            return self.accessctrl.read(addr);
         }
         let addr = canon_oracle_addr(addr);
         // Phase 0b.1 Commit B: PPB addresses are routed through
@@ -3371,7 +3372,7 @@ impl Bus {
 
     pub fn write32(&mut self, addr: u32, val: u32, core: u8) {
         if accessctrl::AccessCtrl::owns(addr) {
-            let mut policy = self.accessctrl.lock().unwrap();
+            let policy = &mut self.accessctrl;
             let access = policy.contexts[core as usize];
             if policy.write(addr, val, access) == accessctrl::Write::BusError {
                 self.atomics.set_bus_fault(core as usize, addr);
@@ -3700,7 +3701,7 @@ impl Bus {
     /// Per HLD V5 §5.6 ordering contract: peripherals tick first (to
     /// produce DREQ), then `tick_dma` consumes the snapshot.
     fn dma_read32(&self, offset: u32, core: u8) -> u32 {
-        let access = self.accessctrl.lock().unwrap().contexts[core as usize];
+        let access = self.accessctrl.contexts[core as usize];
         match self.dma.read32_as(offset, access) {
             Ok(value) => value,
             Err(()) => {
@@ -3712,7 +3713,7 @@ impl Bus {
     }
 
     fn dma_write32(&mut self, offset: u32, value: u32, alias: u32, core: u8) {
-        let access = self.accessctrl.lock().unwrap().contexts[core as usize];
+        let access = self.accessctrl.contexts[core as usize];
         if self.dma.write32_as(offset, value, alias, access).is_err() {
             self.atomics
                 .set_bus_fault(core as usize, crate::dma::DMA_BASE + offset);
@@ -3769,7 +3770,7 @@ impl CoreBus for Bus {
         secure: bool,
         privileged: bool,
     ) -> bool {
-        let mut policy = self.accessctrl.lock().unwrap();
+        let policy = &mut self.accessctrl;
         let access = accessctrl::Access::core(core, secure, privileged);
         policy.contexts[core as usize] = policy.effective(access);
         if !policy.permitted(addr, access) || !policy.permitted(addr.wrapping_add(size - 1), access)
@@ -3781,7 +3782,7 @@ impl CoreBus for Bus {
     }
 
     fn end_access(&mut self, core: u8) {
-        self.accessctrl.lock().unwrap().contexts[core as usize] = accessctrl::Access::debugger();
+        self.accessctrl.contexts[core as usize] = accessctrl::Access::debugger();
     }
 
     #[inline(always)]

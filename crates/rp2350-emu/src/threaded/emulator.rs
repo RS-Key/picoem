@@ -361,7 +361,7 @@ impl ThreadedEmulator {
         }
 
         let shared = SharedState {
-            accessctrl,
+            accessctrl: Arc::new(Mutex::new(accessctrl)),
             memory: shared_mem,
             gpio: shared_gpio,
             sio: shared_sio,

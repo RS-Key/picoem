@@ -942,8 +942,6 @@ impl Dma {
             _ => return false,
         };
         bus.accessctrl
-            .lock()
-            .unwrap()
             .nonsecure_dreq_permitted(address, access.privileged)
     }
 
@@ -978,12 +976,7 @@ impl Dma {
                 return;
             }
         }
-        let old_context = {
-            let mut ctrl = bus.accessctrl.lock().unwrap();
-            let old = ctrl.contexts[0];
-            ctrl.contexts[0] = access;
-            old
-        };
+        let old_context = std::mem::replace(&mut bus.accessctrl.contexts[0], access);
         let old_fault = bus.bus_fault(0);
         let old_address = bus.bus_fault_addr(0);
         bus.clear_bus_fault(0);
@@ -994,7 +987,7 @@ impl Dma {
             let written = self.dma_routed_write(write_addr, read.unwrap_or(0), size, bus, access);
             (written.is_err() || bus.bus_fault(0)).then_some(CTRL_WRITE_ERROR)
         };
-        bus.accessctrl.lock().unwrap().contexts[0] = old_context;
+        bus.accessctrl.contexts[0] = old_context;
         bus.clear_bus_fault(0);
         if old_fault {
             bus.atomics.set_bus_fault(0, old_address);
@@ -1074,7 +1067,7 @@ impl Dma {
             return false;
         };
         let access = self.security.channel_access(channel);
-        let ctrl = bus.accessctrl.lock().unwrap();
+        let ctrl = &bus.accessctrl;
         if !ctrl.permitted(addr, access) || !ctrl.permitted(end, access) {
             return false;
         }

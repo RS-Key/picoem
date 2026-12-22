@@ -535,7 +535,7 @@ impl Emulator {
         self.bus.timer1.reset();
         self.bus.sio.reset();
         self.bus.sio_ns.reset();
-        *self.bus.accessctrl.lock().unwrap() = crate::bus::accessctrl::AccessCtrl::default();
+        self.bus.accessctrl = crate::bus::accessctrl::AccessCtrl::default();
         for pio in &mut self.bus.pio {
             pio.reset();
         }
