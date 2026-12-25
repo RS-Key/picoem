@@ -257,6 +257,10 @@ impl Default for Config {
 /// firmware-observable timing the emulator currently models.
 pub const DEFAULT_STEP_QUANTUM: u32 = 64;
 
+/// A run of decoded blocks may pass its target by one block. A shorter quantum asks
+/// for a finer interleave than that and gets one instruction at a time.
+const BLOCK_QUANTUM: u32 = 32;
+
 /// Architecture selector. RP2350 ships both an Arm and a RISC-V
 /// complex; OTP/POWMAN picks one at power-up. V1 only constructs the
 /// Arm path with a real ISA — see
@@ -334,6 +338,12 @@ pub struct Emulator {
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
     pub step_quantum: u32,
+    /// How long one [`Self::step`] may get while the only running core computes:
+    /// no register access, no interrupt and no exception falls into the part past
+    /// `step_quantum`. 0 keeps every step at `step_quantum`. Serial Arm only.
+    pub burst: u32,
+    /// Cycles the last serial [`Self::step`] took.
+    pub elapsed: u32,
     /// Execution model chosen at build time; cannot change
     /// post-construction. Dispatch for [`Self::step`] / [`Self::run`] /
     /// [`Self::run_quantum`] branches on this.
@@ -752,8 +762,18 @@ impl Emulator {
         // instead of a one-quantum-stale value.
         self.update_gpio();
 
+        let burst = self.burst.saturating_sub(self.step_quantum);
+        let mut extra = 0;
         match &mut self.cores {
-            Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
+            Cores::Arm(cs) => {
+                step_pair_arm(
+                    cs,
+                    &mut self.bus,
+                    target,
+                    self.step_quantum >= BLOCK_QUANTUM,
+                );
+                extra = run_on(cs, &mut self.bus, burst);
+            }
             Cores::RiscV(cs) => step_pair_riscv(cs, &mut self.bus, target),
         }
 
@@ -769,7 +789,9 @@ impl Emulator {
             self.shutdown_requested = true;
         }
 
-        self.clock.advance(self.step_quantum as u64);
+        let elapsed = self.step_quantum + extra;
+        self.elapsed = elapsed;
+        self.clock.advance(u64::from(elapsed));
         // S4: peripherals tick the full quantum, not `consumed` (bytes
         // the cores actually executed). V5 §5.5 prescribes an
         // unconditional per-cycle tick; batching by `step_quantum`
@@ -780,7 +802,7 @@ impl Emulator {
         // uses `consumed` instead; rp2350_emu explicitly diverges because
         // the ARMv8-M dual-core contention model is disabled here
         // (CLAUDE.md "Bank contention model").
-        self.tick_peripherals(self.step_quantum);
+        self.tick_peripherals(elapsed);
         // RISC-V has no SysTick — the SysTick block lives on the M33 PPB.
         if self.cores.is_arm() {
             self.tick_systick();
@@ -1029,6 +1051,8 @@ impl Emulator {
             bus: seeded_bus,
             clock: seeded_clock,
             step_quantum: self.step_quantum,
+            burst: 0,
+            elapsed: 0,
             execution_model: ExecutionModel::Serial,
             threaded: None,
             panic_info: None,
@@ -1526,7 +1550,8 @@ impl Emulator {
 /// indirection is needed. `update_latest_cycles` publishes the core's
 /// cycle counter into its PPB so DWT_CYCCNT reads/writes land on a fresh
 /// value — staleness is bounded by one instruction.
-fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
+fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64, blocks: bool) {
+    drop_overwritten_blocks(cs, bus);
     for core_id in 0..2 {
         // Quantum-boundary IRQ merge: peripherals in `tick_peripherals`
         // at the previous quantum raised IRQs via `assert_irq_*`.
@@ -1547,7 +1572,30 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
             // value. Staleness is bounded by one instruction.
             let cyc = cs[core_id].cycles;
             cs[core_id].ppb.update_latest_cycles(cyc);
+            // The last instruction may have raised an interrupt.
+            if bus.atomics.irq_pending_load(core_id) != 0 {
+                let pending = bus.atomics.take_irq_pending(core_id);
+                cs[core_id].ppb.merge_irq_pending(pending);
+            }
+            if blocks && !cs[core_id].exception_due() {
+                cs[core_id].run_blocks(bus, target);
+                if cs[core_id].cycles >= target {
+                    break;
+                }
+                cs[core_id].skip_dma_wait(bus, target);
+                let cyc = cs[core_id].cycles;
+                cs[core_id].ppb.update_latest_cycles(cyc);
+            } else {
+                cs[core_id].forget_dma_wait();
+            }
+            // The decode cache of `step` hears of overwritten code the same way.
+            let pc = cs[core_id].regs.pc();
+            if pc >> 28 == 2 {
+                bus.code_map.mark(pc);
+                bus.code_map.mark(pc.wrapping_add(2));
+            }
             cs[core_id].step(bus);
+            drop_overwritten_blocks(cs, bus);
 
             // (c) Drain per-instruction cache-invalidation queue into
             // the core that just ran. Phase 3 follow-up #10 — the
@@ -1597,6 +1645,48 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
             cs[peer].exclusive_address = None;
         }
         cs[core_id].did_write_this_quantum = false;
+    }
+}
+
+/// Let the only running core go on past its quantum, by up to `most` cycles, while
+/// it runs decoded blocks: nothing outside it can see the difference. Returns how
+/// far it went.
+fn run_on(cs: &mut [CortexM33; 2], bus: &mut Bus, most: u32) -> u32 {
+    if most == 0 {
+        return 0;
+    }
+    let awake = |core: &CortexM33| !core.is_halted() && !core.is_wfe_waiting();
+    let runner = match (awake(&cs[0]), awake(&cs[1])) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return 0,
+    };
+    drop_overwritten_blocks(cs, bus);
+    let core = &mut cs[runner];
+    if bus.atomics.irq_pending_load(runner) != 0 || core.exception_due() {
+        return 0;
+    }
+    let before = core.cycles;
+    core.run_blocks(bus, before + u64::from(most));
+    let extra = core.cycles - before;
+    core.ppb.update_latest_cycles(before + extra);
+    let wrote = std::mem::take(&mut core.did_write_this_quantum);
+    let peer = &mut cs[1 - runner];
+    peer.cycles += extra;
+    peer.ppb.update_latest_cycles(peer.cycles);
+    if wrote {
+        peer.exclusive_address = None;
+    }
+    extra as u32
+}
+
+/// A store reached decoded instructions: both cores decode afresh.
+fn drop_overwritten_blocks(cs: &mut [CortexM33; 2], bus: &mut Bus) {
+    if bus.code_map.written {
+        bus.code_map.clear();
+        for core in cs {
+            core.invalidate_decode_cache_regions(bus::invalidation_regions::BULK);
+        }
     }
 }
 
@@ -1737,6 +1827,8 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            burst: 0,
+            elapsed: 0,
             execution_model: self.execution,
             #[cfg(all(
                 feature = "threading",

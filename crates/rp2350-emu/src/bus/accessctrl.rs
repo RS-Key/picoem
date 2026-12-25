@@ -49,6 +49,8 @@ pub(crate) struct AccessCtrl {
     registers: [u32; REGISTER_COUNT],
     pub contexts: [Access; 2],
     pub peri_nonsec: [u32; 2],
+    /// Counts the writes, which can change what a cached permission says.
+    pub generation: u32,
 }
 
 impl Default for AccessCtrl {
@@ -71,6 +73,7 @@ impl Default for AccessCtrl {
             registers,
             contexts: [Access::debugger(); 2],
             peri_nonsec: [0; 2],
+            generation: 0,
         }
     }
 }
@@ -102,6 +105,7 @@ impl AccessCtrl {
     }
 
     pub fn write(&mut self, addr: u32, value: u32, access: Access) -> Write {
+        self.generation = self.generation.wrapping_add(1);
         let access = self.effective(access);
         let offset = addr & 0xfff & !3;
         if !access.privileged || access.master == Master::Dma {
@@ -147,11 +151,13 @@ impl AccessCtrl {
                     let force = self.registers[1];
                     let contexts = self.contexts;
                     let peri_nonsec = self.peri_nonsec;
+                    let generation = self.generation;
                     *self = Self::default();
                     self.registers[0] = lock;
                     self.registers[1] = force;
                     self.contexts = contexts;
                     self.peri_nonsec = peri_nonsec;
+                    self.generation = generation;
                 }
             }
             0x0c => *old = new,

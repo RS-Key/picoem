@@ -549,6 +549,44 @@ impl StateMachine {
         if t == 0 { 32 } else { t }
     }
 
+    /// Whether the machine is about to start the first instruction of its wrap
+    /// loop with every bit of the last word shifted out, left first.
+    fn is_between_words(&self) -> bool {
+        const OUT_SHIFTDIR: u32 = 1 << 19;
+        self.enabled
+            && !self.stalled
+            && self.delay_count == 0
+            && self.pending_exec.is_none()
+            && u32::from(self.pc) == (self.execctrl >> 7) & 0x1F
+            && self.is_autopull_enabled()
+            && self.shiftctrl & OUT_SHIFTDIR == 0
+            && self.osr_count == self.pull_threshold()
+    }
+
+    /// Let a loop of a one-bit `OUT PINS` and one more cycle shift the next word's
+    /// top byte out in one go. `None` unless a word is queued, the machine is
+    /// between words and a word is 8 bits. The loop itself is the caller's claim.
+    pub(super) fn shift_byte(&mut self, shared_pin_values: &mut u32) -> Option<u8> {
+        if self.pull_threshold() != 8 || !self.is_between_words() {
+            return None;
+        }
+        let word = self.tx_fifo.pop()?;
+        self.osr = word << 8;
+        let byte = (word >> 24) as u8;
+        let (base, count) = (self.pinctrl & 0x1F, (self.pinctrl >> 20) & 0x3F);
+        Self::write_pin_field(
+            shared_pin_values,
+            u32::from(byte & 1),
+            base as u8,
+            count as u8,
+        );
+        for step in 0..2 {
+            let visits = &mut self.pc_visits[usize::from(self.pc + step) & 0x1F];
+            *visits = visits.wrapping_add(8);
+        }
+        Some(byte)
+    }
+
     /// Check if autopull is enabled (SHIFTCTRL bit 17).
     fn is_autopull_enabled(&self) -> bool {
         (self.shiftctrl >> 17) & 1 != 0

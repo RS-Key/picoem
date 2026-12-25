@@ -396,6 +396,8 @@ pub struct Bus {
     /// bank penalty) or non-sequential (bank penalty applies).
     /// Initialized to `u32::MAX` so the first fetch is non-sequential.
     pub(crate) last_fetch_addr: u32,
+    /// The SRAM both cores decoded blocks from.
+    pub(crate) code_map: crate::core::fast::CodeMap,
     /// 4 KB boot RAM at 0xEFFF_F000..0xF000_0000.
     /// RP2350 maps this as the secure boot stack (USB DPRAM secure alias).
     /// Initial SP = 0xF000_0000 (top of this region).
@@ -647,6 +649,7 @@ impl Bus {
             flash_loaded: false,
             burst_mode: false,
             last_fetch_addr: u32::MAX,
+            code_map: crate::core::fast::CodeMap::new(),
             boot_ram: Box::new([0u8; 4096]),
             xip_sram: Box::new([0u8; 16384]),
             qmi_regs: [0u32; 28],
@@ -1636,6 +1639,10 @@ impl Bus {
     fn invalidate_pc_range(&mut self, addr: u32, len: u8) {
         debug_assert!(len == 1 || len == 2 || len == 4);
         if matches!(addr >> 28, 0x0..=0x2) {
+            self.code_map.wrote(addr);
+            if len == 4 {
+                self.code_map.wrote(addr.wrapping_add(2));
+            }
             self.pending_cache_invalidations.push(addr);
             if len == 4 {
                 // `write32` spans `{addr-2, addr, addr+2}`; one push only
@@ -3606,6 +3613,17 @@ impl Bus {
     /// Bit positions follow `dreq.rs` constants — RP2350 datasheet
     /// §12.6.4.2 Table 124. Called by `Dma::tick` before arbitration so
     /// the DMA sees a consistent snapshot across all channels.
+    /// One of the PIO request lines, DREQ 0..24: per block four TX, four RX.
+    pub(crate) fn pio_dreq(&self, treq: u8) -> bool {
+        let pio = &self.pio[usize::from(treq / 8)];
+        let sm = usize::from(treq % 4);
+        if treq & 4 == 0 {
+            pio.tx_dreq(sm)
+        } else {
+            pio.rx_dreq(sm)
+        }
+    }
+
     pub fn collect_dreqs(&self) -> u64 {
         let mut bits = 0u64;
 
@@ -3719,13 +3737,32 @@ impl Bus {
         self.tick_dma_cycles(1);
     }
 
+    /// Let DMA refill the FIFOs of a PIO block that was stepped ahead of the cores.
+    /// Returns whether a channel still has something to move.
+    pub fn refill_from_dma(&mut self) -> bool {
+        if self.is_held_in_reset_bit(RESET_DMA) || !self.dma.any_busy() {
+            return false;
+        }
+        self.tick_dma_cycles(crate::dma::NUM_CHANNELS as u32);
+        self.dma.any_busy()
+    }
+
     fn tick_dma_cycles(&mut self, cycles: u32) {
         // Move the 16-channel controller out once per quantum. DMA accesses
         // to its own registers already go through the live controller.
         let mut dma = std::mem::take(&mut self.dma);
+        if cycles >= crate::dma::FIFO_FILL_CYCLES {
+            dma.fill_pio_fifo(self);
+        }
         for _ in 0..cycles {
-            dma.tick(self);
+            let waits = dma.waits_for_pio(self);
+            if !waits {
+                dma.tick(self);
+            }
             dma.route_irqs(&self.atomics);
+            if waits {
+                break;
+            }
         }
         self.dma = dma;
     }

@@ -60,6 +60,9 @@ threading = []
 # declare `required-features = ["testing"]`. Callers outside of the
 # test tree should never enable this.
 testing = []
+# Repeat every run of decoded blocks with `CortexM33::step` and panic where
+# registers, flags, cycles or SRAM differ. Slow; for tests of the blocks only.
+verify-blocks = []
 
 [dependencies]
 picoem-common = { version = "0.2", path = "../picoem-common" }

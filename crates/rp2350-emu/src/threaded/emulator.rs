@@ -132,6 +132,8 @@ impl ThreadedEmulator {
             bus,
             clock,
             step_quantum,
+            burst: _,
+            elapsed: _,
             execution_model: _,
             threaded: _,
             panic_info: _,
@@ -225,6 +227,8 @@ impl ThreadedEmulator {
             pending_cache_invalidations: _,
             pending_invalidation_regions: _,
             last_fetch_addr: _,
+            // The workers run no decoded blocks.
+            code_map: _,
             warned_addrs: _,
             watchdog_reset_requested: _,
             syscfg: _,
