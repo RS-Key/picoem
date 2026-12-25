@@ -8,6 +8,7 @@ mod execute_fpu;
 #[cfg(test)]
 pub(crate) mod execute_fpu;
 pub(crate) mod execute_thumb32;
+pub(crate) mod fast;
 pub mod registers;
 mod security;
 
@@ -374,6 +375,14 @@ pub struct CortexM33 {
     /// services the call and resumes it with
     /// [`crate::Emulator::return_from_rom_call`].
     pub rom_call_pending: Option<[u8; 2]>,
+    /// Decoded blocks for [`crate::Emulator::step_blocks`], made on first use.
+    pub(crate) fast: Option<Box<fast::Fast>>,
+    pub(crate) poll: fast::Poll,
+    /// SRAM a run of blocks overwrote, to undo it.
+    #[cfg(feature = "verify-blocks")]
+    pub(crate) journal: Vec<(usize, Vec<u8>)>,
+    #[cfg(feature = "verify-blocks")]
+    pub(crate) trail: Vec<(u32, u64, fast::Op)>,
 }
 
 /// Every ROM hook PC lies below this address: the 32 KB bootrom at
@@ -418,6 +427,12 @@ impl CortexM33 {
             bootrom_hook_fired: false,
             rom_call_hooks: Vec::new(),
             rom_call_pending: None,
+            fast: None,
+            poll: fast::Poll::default(),
+            #[cfg(feature = "verify-blocks")]
+            journal: Vec::new(),
+            #[cfg(feature = "verify-blocks")]
+            trail: Vec::new(),
         }
     }
 
@@ -713,6 +728,7 @@ impl CortexM33 {
     ///
     /// If `regions == 0`, this is a no-op.
     pub fn invalidate_decode_cache_regions(&mut self, regions: u8) {
+        self.flush_blocks();
         use crate::bus::{DecodedOp, invalidation_regions::BULK};
         if regions == 0 {
             return;
@@ -885,6 +901,10 @@ impl CortexM33 {
 
     /// A write to the SCS as this core's security state sees it.
     fn ppb_write32(&mut self, addr: u32, val: u32) {
+        // An MPU or SAU register: what the decoded blocks may touch changed.
+        if (0xED90..=0xEDE8).contains(&(addr & 0xFFFF)) {
+            self.flush_blocks();
+        }
         if SCS_NS_ALIAS.contains(&addr) {
             if self.secure {
                 self.ppb.write32_ns(addr, val);

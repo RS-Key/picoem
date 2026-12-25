@@ -44,6 +44,11 @@ mod security;
 use crate::dreq::{DREQ_FORCE, DREQ_TIMER0, DREQ_TIMER3};
 use crate::irq::{IRQ_DMA_IRQ_0, IRQ_DMA_IRQ_1, IRQ_DMA_IRQ_2, IRQ_DMA_IRQ_3};
 
+/// The request lines of the three PIO blocks come first.
+const PIO_DREQS: u8 = 24;
+/// Enough for one transfer into every entry of a joined PIO FIFO.
+pub(crate) const FIFO_FILL_CYCLES: u32 = 8;
+
 /// Total number of DMA channels on RP2350 (datasheet §12.6.1).
 pub const NUM_CHANNELS: usize = 16;
 
@@ -427,6 +432,74 @@ impl Dma {
             let y = reg & 0xFFFF;
             x != 0 && y != 0
         })
+    }
+
+    /// Fill a PIO TX FIFO from SRAM byte by byte, as [`Self::tick`] would within
+    /// [`FIFO_FILL_CYCLES`], if that is all the controller has to do. Leaves the
+    /// last transfer, with its interrupt and chain, to `tick`.
+    pub(crate) fn fill_pio_fifo(&mut self, bus: &mut Bus) {
+        const PLAIN: u32 = CTRL_INCR_READ;
+        const FIELDS: u32 = CTRL_INCR_READ
+            | CTRL_INCR_WRITE
+            | CTRL_DATA_SIZE_MASK
+            | CTRL_RING_SIZE_MASK
+            | CTRL_RING_SEL;
+        // A test may count every transfer.
+        if cfg!(feature = "testing") || self.timer != [0; 4] {
+            return;
+        }
+        let mut busy = (0..NUM_CHANNELS).filter(|&i| self.channels[i].busy);
+        let (Some(i), None) = (busy.next(), busy.next()) else {
+            return;
+        };
+        let DmaChannel {
+            ctrl, write_addr, ..
+        } = self.channels[i];
+        let treq = self.channels[i].treq_sel();
+        let (block, sm) = (u32::from(treq / 8), u32::from(treq % 4));
+        let register = 0x010 + sm * 4;
+        if ctrl & FIELDS != PLAIN
+            || treq >= PIO_DREQS
+            || treq & 4 != 0
+            || write_addr != 0x5020_0000 + (block << 20) + register
+            || !self.transfer_allowed(write_addr, 1, i, bus)
+            || !self.dreq_visible(treq, i, bus)
+        {
+            return;
+        }
+        let mut word = None;
+        while self.channels[i].trans_count > 1 && bus.pio_dreq(treq) {
+            let addr = self.channels[i].read_addr;
+            if word != Some(addr >> 2) {
+                if addr >> 24 != 0x20 || !self.transfer_allowed(addr, 1, i, bus) {
+                    return;
+                }
+                word = Some(addr >> 2);
+            }
+            let Some(&byte) = bus.memory.sram_bytes().get(addr as usize & 0xFF_FFFF) else {
+                return;
+            };
+            // A byte write reaches all four lanes.
+            bus.pio[block as usize].write32(register, u32::from(byte) * 0x0101_0101, 0);
+            self.channels[i].read_addr = addr + 1;
+            self.channels[i].trans_count -= 1;
+        }
+    }
+
+    pub(crate) fn any_busy(&self) -> bool {
+        self.channels.iter().any(|c| c.busy)
+    }
+
+    /// Whether every busy channel waits for a PIO FIFO: until a PIO block or a
+    /// core runs again, [`Self::tick`] does nothing.
+    pub(crate) fn waits_for_pio(&self, bus: &Bus) -> bool {
+        let waits = |c: &DmaChannel| {
+            let treq = c.treq_sel();
+            !c.busy || (treq < PIO_DREQS && !bus.pio_dreq(treq))
+        };
+        self.timer.iter().all(|&reg| reg == 0)
+            && !self.timer_dreq_asserted.contains(&true)
+            && self.channels.iter().all(waits)
     }
 
     /// Borrow a channel read-only (exposed for tests / observability).
@@ -889,7 +962,12 @@ impl Dma {
             return;
         }
 
-        let dreqs = bus.collect_dreqs();
+        let mut busy = self.channels.iter().filter(|c| c.busy);
+        let dreqs = match (busy.next().map(DmaChannel::treq_sel), busy.next()) {
+            // The other request lines matter only to a second channel.
+            (Some(treq), None) if treq < PIO_DREQS => u64::from(bus.pio_dreq(treq)) << treq,
+            _ => bus.collect_dreqs(),
+        };
         for i in 0..NUM_CHANNELS {
             // Re-fetch `busy` each iteration: an earlier channel's
             // `issue_transfer` may have chain-armed a higher-index
@@ -1161,33 +1239,21 @@ impl Dma {
     /// after [`Self::tick`] so both cores' NVICs latch any just-completed
     /// transfer. Phase 3 Stage 1 migrated the storage off `Bus`.
     pub fn route_irqs(&self, atomics: &crate::threaded::CoreAtomics) {
-        if (self.intr | self.intf0)
-            & self.inte0
-            & self.security.channel_mask(self.security.irq_level(0))
-            != 0
-        {
+        let raised = (self.intr | self.intf0) & self.inte0;
+        if raised != 0 && raised & self.security.channel_mask(self.security.irq_level(0)) != 0 {
             // DMA IRQs are shared — both cores see them.
             atomics.assert_irq_shared(IRQ_DMA_IRQ_0);
         }
-        if (self.intr | self.intf1)
-            & self.inte1
-            & self.security.channel_mask(self.security.irq_level(1))
-            != 0
-        {
+        let raised = (self.intr | self.intf1) & self.inte1;
+        if raised != 0 && raised & self.security.channel_mask(self.security.irq_level(1)) != 0 {
             atomics.assert_irq_shared(IRQ_DMA_IRQ_1);
         }
-        if (self.intr | self.intf2)
-            & self.inte2
-            & self.security.channel_mask(self.security.irq_level(2))
-            != 0
-        {
+        let raised = (self.intr | self.intf2) & self.inte2;
+        if raised != 0 && raised & self.security.channel_mask(self.security.irq_level(2)) != 0 {
             atomics.assert_irq_shared(IRQ_DMA_IRQ_2);
         }
-        if (self.intr | self.intf3)
-            & self.inte3
-            & self.security.channel_mask(self.security.irq_level(3))
-            != 0
-        {
+        let raised = (self.intr | self.intf3) & self.inte3;
+        if raised != 0 && raised & self.security.channel_mask(self.security.irq_level(3)) != 0 {
             atomics.assert_irq_shared(IRQ_DMA_IRQ_3);
         }
     }

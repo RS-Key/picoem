@@ -54,6 +54,19 @@ impl Memory {
         self.xip.len()
     }
 
+    /// The whole of ROM and SRAM, for callers that check their own bounds.
+    pub fn rom_bytes(&self) -> &[u8] {
+        &self.rom
+    }
+
+    pub fn sram_bytes(&self) -> &[u8] {
+        &self.sram
+    }
+
+    pub fn sram_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.sram
+    }
+
     // --- ROM ---
 
     pub fn load_rom(&mut self, data: &[u8]) {
