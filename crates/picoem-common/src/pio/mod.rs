@@ -375,6 +375,17 @@ impl PioBlock {
         self.bump_pad_out_diag();
     }
 
+    /// Shift a queued word's top byte out of machine `sm` as 16 clocks of
+    /// [`Self::step_with_pins`] would, if it is between two words. Only for a loop of
+    /// `OUT PINS, 1` and one more cycle, at a clock divider of 1, that runs alone.
+    pub fn shift_byte(&mut self, sm: usize) -> Option<u8> {
+        let byte = self.sm.get_mut(sm)?.shift_byte(&mut self.shared_pin_values);
+        if byte.is_some() {
+            self.merge_pin_outputs();
+        }
+        byte
+    }
+
     /// Advance PIO block by `n` system clocks. Quantum-end variant of
     /// [`Self::step`], with a bulk advance when every enabled SM waits for TX data.
     pub fn step_n(&mut self, n: u32, gpio_in: u32) {
@@ -4084,6 +4095,10 @@ impl PioBlock {
 #[cfg(test)]
 #[path = "idle_tests.rs"]
 mod idle_tests;
+
+#[cfg(test)]
+#[path = "shift_tests.rs"]
+mod shift_tests;
 
 #[cfg(test)]
 #[path = "txstall_tests.rs"]
