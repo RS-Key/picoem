@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (C) 2026 RS-Key contributors
+set -eu
+
+if git diff --cached --quiet --; then
+  echo "No staged changes."
+  exit 0
+fi
+
+tools=$(git rev-parse --path-format=absolute --git-path rskey-tools)
+export PATH="$tools:$PATH"
+command -v betterleaks >/dev/null || {
+  echo "Install Betterleaks 2.0.3 to run the pre-commit hook." >&2
+  exit 1
+}
+
+# Check the proposed tree without stashing or staging working edits.
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rskey-index.XXXXXXXX")
+trap 'rm -rf "$snapshot"' EXIT
+trap 'exit 1' HUP INT TERM
+git checkout-index --all --prefix="$snapshot/"
+unset BETTERLEAKS_VALIDATE BETTERLEAKS_ANALYZE
+betterleaks fs --no-banner --redact=100 --no-allow-signatures \
+  --ignore-file .githooks/betterleaks.ignore "$snapshot"
+git diff --cached --check
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/pre-commit"
+export CARGO_NET_OFFLINE=true
+# Check only changed Rust sources to avoid reformatting untouched upstream modules.
+if ! git diff --cached --quiet --diff-filter=ACMRT -- 'crates/*.rs'; then
+  git diff --cached --name-only --diff-filter=ACMRT -z -- 'crates/*.rs' |
+    (cd "$snapshot" && xargs -0 rustfmt --edition 2024 --check --config skip_children=true)
+fi
+cd "$snapshot"
+set -- -p picoem-common -p rp2040-emu -p rp2350-emu
+cargo clippy --locked --lib "$@" -- -D warnings
+cargo test --locked --lib "$@"
