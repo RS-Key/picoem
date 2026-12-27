@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (C) 2026 RS-Key contributors
+
+name: RP2350 core
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt,clippy
+      - run: cargo fmt -p rp2350-emu -p picoem-common -- --check
+      - run: cargo clippy --locked -p rp2350-emu -p picoem-common --all-features --all-targets -- -D warnings
+      - run: cargo test --locked -p rp2350-emu -p picoem-common --lib
