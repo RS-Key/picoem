@@ -1190,9 +1190,12 @@ impl Emulator {
                     // WFI wake: enabled pending IRQ clears WFI sleep.
                     // The peek is non-consuming; the next step() will
                     // merge via `take_irq_pending`.
-                    // A core parked on a hooked ROM call waits for the host
-                    // (`return_from_rom_call`), not for an interrupt.
-                    if self.bus.atomics.is_halted(i) && arm[i].rom_call_pending.is_none() {
+                    // IRQs wake WFI. A ROM call waits for the host, and a reboot
+                    // must keep its flags in r0 until the host handles it.
+                    if self.bus.atomics.is_halted(i)
+                        && arm[i].rom_call_pending.is_none()
+                        && !arm[i].bootrom_hook_fired
+                    {
                         let pending = self.bus.atomics.irq_pending_load(i);
                         if pending != 0 && arm[i].ppb.any_pending_enabled(pending) {
                             self.bus.atomics.clear_halted(i);
