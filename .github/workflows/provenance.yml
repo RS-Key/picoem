@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Copyright (C) 2026 RS-Key contributors
+
+name: provenance
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: provenance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  provenance:
+    if: github.repository == 'RS-Key/picoem' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      actions: read
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/provenance-build.yml
