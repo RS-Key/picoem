@@ -14,6 +14,9 @@ public release simply ships those current versions.
 
 ## [Unreleased]
 
+- RP2350 keeps the ROM reboot request and its BOOTSEL flags intact when a timer
+  interrupt fires in the same execution step.
+
 ## [2026-05-09] — fifth release
 
 Catch-up patch republication of the three library crates that were

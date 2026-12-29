@@ -346,6 +346,48 @@ mod tests {
         );
     }
 
+    fn timer_at_quantum_end() -> Emulator {
+        use crate::bus::RESET_TIMER0;
+        use crate::peripherals::timer::{ALARM0_OFFSET, INTE_OFFSET, TIMER0_BASE};
+
+        const RESETS_CLR: u32 = 0x4002_3000;
+        const NVIC_ISER0: u32 = 0xE000_E100;
+        const ALARM0: u32 = 1;
+
+        let mut emu = Emulator::new(Config::default());
+        emu.load_bootrom(&pinned_bootrom());
+        emu.reset();
+        emu.core_mut(1).halt();
+        emu.mmio_write32(RESETS_CLR, 1 << RESET_TIMER0);
+        emu.mmio_write32(NVIC_ISER0, ALARM0);
+        emu.mmio_write32(TIMER0_BASE + INTE_OFFSET, ALARM0);
+        // The alarm must fire after the core step, before the host sees shutdown.
+        emu.mmio_write32(TIMER0_BASE + ALARM0_OFFSET, 0);
+        emu
+    }
+
+    #[test]
+    fn timer_irq_wakes_a_core_waiting_for_interrupts() {
+        let mut emu = timer_at_quantum_end();
+        emu.core_mut(0).halt();
+        emu.step().unwrap();
+        assert!(!emu.core(0).is_halted());
+    }
+
+    #[test]
+    fn timer_irq_preserves_the_rom_reboot_request() {
+        const REBOOT_TYPE_BOOTSEL: u32 = 2;
+
+        let mut emu = timer_at_quantum_end();
+        let core = emu.core_mut(0);
+        core.regs.set_pc(core.bootrom_reboot_hook_pc_s.unwrap());
+        core.regs.r[0] = REBOOT_TYPE_BOOTSEL;
+        emu.step().unwrap();
+        assert!(emu.shutdown_requested && emu.core(0).bootrom_hook_fired);
+        assert!(emu.core(0).is_halted(), "IRQ woke the ROM reboot hook");
+        assert_eq!(emu.core(0).regs.r[0], REBOOT_TYPE_BOOTSEL);
+    }
+
     /// Hook must NOT fire while PC is somewhere unrelated. We seed
     /// SRAM with a tiny self-loop and run a few quanta — the latch
     /// should remain clear.
