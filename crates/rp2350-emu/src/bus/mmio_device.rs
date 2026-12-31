@@ -58,6 +58,7 @@ use std::any::Any;
 
 use super::{Bus, invalidation_regions};
 use crate::memory::Memory;
+use crate::observe::{Kind, Master};
 
 /// A host-side peripheral model. See the [module docs](self) for the
 /// access contract.
@@ -94,8 +95,11 @@ pub trait MmioDevice: Any + Send {
 pub struct MmioCtx<'a> {
     /// True if the current access uses the Non-secure bus view.
     pub nonsecure: bool,
-    /// Bus master that issued the access (core 0 / 1); 0 inside
-    /// [`MmioDevice::tick`].
+    /// Issuer of the transaction. Ticks have no master or bus attributes.
+    pub master: Option<Master>,
+    /// Effective privilege after ACCESSCTRL policy.
+    pub privileged: bool,
+    /// Legacy bus slot. DMA also uses slot 0. Check master for identity.
     pub core: u8,
     /// Master cycle at the start of the current quantum. Staleness is
     /// bounded by one quantum, as for the built-in peripherals.
@@ -339,7 +343,7 @@ impl Bus {
         &mut self,
         index: usize,
         core: u8,
-        addr: Option<u32>,
+        transfer: Option<(u32, u8, bool)>,
         f: impl FnOnce(&mut dyn MmioDevice, &mut MmioCtx) -> R,
     ) -> R {
         let (cycle, sys_clk_hz) = (self.master_cycle, self.clock_tree.sys_clk_hz);
@@ -349,8 +353,18 @@ impl Bus {
             pending_invalidation_regions,
             ..
         } = self;
+        use super::accessctrl::Master as Source;
+        let access = self.accessctrl.contexts[core as usize];
+        let master = transfer.map(|_| match access.master {
+            Source::Core0 => Master::Cpu(0),
+            Source::Core1 => Master::Cpu(1),
+            Source::Dma(channel) => Master::Dma(channel),
+            Source::Debugger => Master::Debugger,
+        });
         let mut ctx = MmioCtx {
-            nonsecure: !self.accessctrl.contexts[core as usize].secure,
+            master,
+            privileged: master.is_some() && access.privileged,
+            nonsecure: master.is_some() && !access.secure,
             core,
             cycle,
             sys_clk_hz,
@@ -365,8 +379,18 @@ impl Bus {
         let r = f(external_mmio[index].device.as_mut(), &mut ctx);
         let (raise, fault) = (ctx.raise_irqs, ctx.fault);
         self.raise_irqs_u64(raise);
-        if let (true, Some(addr)) = (fault, addr) {
-            self.atomics.set_bus_fault(core as usize, addr);
+        if let (Some((addr, size, write)), Some(issuer)) = (transfer, master) {
+            if fault {
+                self.atomics.set_bus_fault(core as usize, addr);
+            }
+            if self.observer.is_some() {
+                let kind = Kind::Mmio {
+                    write,
+                    privileged: access.privileged,
+                    fault,
+                };
+                self.record(issuer, kind, addr, size.into(), access.secure);
+            }
         }
         r
     }
@@ -384,7 +408,7 @@ impl Bus {
         if self.mount_in_reset(index) {
             return 0;
         }
-        self.with_mount(index, core, Some(addr), |d, ctx| {
+        self.with_mount(index, core, Some((addr, size, false)), |d, ctx| {
             let v = d.read(offset, size, ctx);
             if ctx.fault { 0 } else { v }
         })
@@ -405,7 +429,7 @@ impl Bus {
         if self.mount_in_reset(index) {
             return;
         }
-        self.with_mount(index, core, Some(addr), |d, ctx| {
+        self.with_mount(index, core, Some((addr, size, true)), |d, ctx| {
             d.write(offset, value, size, alias, ctx)
         });
     }
@@ -620,6 +644,29 @@ mod tests {
     /// A stand-in for an external flash chip: a write of `v` to offset 0
     /// programs the halfword `v` at flash offset 0; a read of offset 4
     /// returns the flash word at offset 0 as the device sees it.
+    #[test]
+    fn peer_flash_change_invalidates_both_cores_before_next_xip_fetch() {
+        use super::super::accessctrl::Access;
+        let mut emu = Emulator::new(Config::default());
+        let mut image = vec![0xff; 4096];
+        image[..4].copy_from_slice(&[1, 0x20, 0xfe, 0xe7]);
+        emu.load_flash(&image);
+        emu.mount_mmio(BASE, 16, MmioAliasing::Atomic, FlashChip)
+            .unwrap();
+        for value in [1, 2, 3] {
+            for id in 0..2 {
+                emu.core_mut(id).regs.set_pc(0x1000_0000);
+            }
+            emu.step().unwrap();
+            for id in 0..2 {
+                assert_eq!(emu.core(id).regs.r[0], value, "core {id}");
+            }
+            let writer = (value & 1) as u8;
+            emu.bus.accessctrl.contexts[writer as usize] = Access::core(writer, true, true);
+            emu.bus.write32(BASE, 0x2001 + value, writer);
+        }
+    }
+
     struct FlashChip;
 
     impl MmioDevice for FlashChip {

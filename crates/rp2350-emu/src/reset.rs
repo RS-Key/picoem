@@ -32,6 +32,7 @@ pub struct Domains {
     pub powman_bootdis: Effect,
     pub otp_bootdis: Effect,
     pub otp_locks: Effect,
+    pub otp_controller: Effect,
     pub bootram: Effect,
     pub boot_locks: Effect,
     pub sram: Effect,
@@ -39,7 +40,23 @@ pub struct Domains {
     pub core1: Effect,
 }
 
+/// DS-3 Table 564, WDSEL. Only the OTP stage is resolved here.
+const WDSEL_OTP: u32 = 1 << 1;
+
 impl Cause {
+    /// Resolve an observed watchdog selection. Leave unrelated domains unchanged.
+    pub fn domains_with_wdsel(self, wdsel: u32) -> Domains {
+        let mut domains = self.domains();
+        if matches!(self, Self::WatchdogTimer | Self::WatchdogForce) {
+            (domains.otp_locks, domains.otp_controller) = if wdsel & WDSEL_OTP != 0 {
+                (Effect::Reload, Effect::Clear)
+            } else {
+                (Effect::Retain, Effect::Retain)
+            };
+        }
+        domains
+    }
+
     /// Watchdog variants select soft resets, not watchdog chip-level resets.
     pub fn domains(self) -> Domains {
         use Effect::*;
@@ -49,6 +66,7 @@ impl Cause {
             powman_bootdis: Retain,
             otp_bootdis: Retain,
             otp_locks: Retain,
+            otp_controller: Retain,
             bootram: Retain,
             boot_locks: Retain,
             sram: Retain,
@@ -61,6 +79,7 @@ impl Cause {
             powman_bootdis: Latch,
             otp_bootdis: Retain,
             otp_locks: Reload,
+            otp_controller: Clear,
             bootram: Unknown,
             boot_locks: Clear,
             sram: Unknown,
@@ -86,6 +105,7 @@ impl Cause {
                 watchdog: Retain,
                 powman_bootdis: Retain,
                 otp_locks: Unknown,
+                otp_controller: Unknown,
                 boot_locks: Unknown,
                 ..chip
             },

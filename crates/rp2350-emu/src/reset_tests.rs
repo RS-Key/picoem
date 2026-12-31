@@ -36,3 +36,33 @@ fn chip_and_soft_resets_select_different_domains() {
         bus = fresh;
     }
 }
+
+#[test]
+fn otp_controller_selection_and_locks_share_the_psm_stage() {
+    use Effect::*;
+    for (cause, expected) in [
+        (Cause::Core1, (Retain, Retain)),
+        (Cause::SysResetReq, (Retain, Retain)),
+        (Cause::WatchdogTimer, (Unknown, Unknown)),
+        (Cause::WatchdogForce, (Unknown, Unknown)),
+        (Cause::PowerOn, (Reload, Clear)),
+        (Cause::PowmanPsm, (Reload, Clear)),
+        (Cause::CorePowerDown, (Reload, Clear)),
+    ] {
+        let pair = |d: Domains| (d.otp_locks, d.otp_controller);
+        assert_eq!(pair(cause.domains()), expected);
+        for (mask, selected) in [
+            (0x01ff_fffc, (Retain, Retain)),
+            (0x01ff_fffe, (Reload, Clear)),
+        ] {
+            assert_eq!(
+                pair(cause.domains_with_wdsel(mask)),
+                if expected.0 == Unknown {
+                    selected
+                } else {
+                    expected
+                }
+            );
+        }
+    }
+}

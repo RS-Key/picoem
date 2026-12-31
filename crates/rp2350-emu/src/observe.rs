@@ -8,6 +8,7 @@ pub enum Master {
     Cpu(u8),
     Dma(u8),
     Flash,
+    Debugger,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +20,12 @@ pub enum Kind {
     Return,
     SecurityChange,
     FlashChange,
+    /// Completion after device dispatch, separate from an issued Read/Write.
+    Mmio {
+        write: bool,
+        privileged: bool,
+        fault: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

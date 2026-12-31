@@ -286,3 +286,68 @@ fn nonsecure_channel_cannot_chain_to_a_secure_channel() {
         "NS completion started an S channel"
     );
 }
+
+#[test]
+fn mounted_device_distinguishes_cpu_debugger_and_dma_in_slot_zero() {
+    use crate::bus::mmio_device::{MmioAliasing, MmioCtx, MmioDevice};
+    use crate::observe::{Kind, Master};
+    use std::sync::{Arc, Mutex};
+    const PORT: u32 = 0x4012_0000;
+    struct Port;
+    impl MmioDevice for Port {
+        fn read(&mut self, _: u32, _: u8, ctx: &mut MmioCtx) -> u32 {
+            assert_eq!(ctx.master, Some(Master::Debugger));
+            0
+        }
+        fn write(&mut self, _: u32, _: u32, _: u8, _: u32, ctx: &mut MmioCtx) {
+            if ctx.master == Some(Master::Dma(0)) {
+                ctx.bus_fault();
+            }
+        }
+        fn tick(&mut self, _: u32, ctx: &mut MmioCtx) {
+            assert!(ctx.master.is_none() && !ctx.nonsecure && !ctx.privileged);
+        }
+    }
+    let mut bus = copy_bus(SOURCE, PORT);
+    bus.mount_mmio(PORT, 4, MmioAliasing::Atomic, Port).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    bus.start_observing(move |e| {
+        if let Kind::Mmio {
+            write,
+            privileged,
+            fault,
+        } = e.kind
+        {
+            recorded.lock().unwrap().push((
+                e.master, write, privileged, e.secure, fault, e.bytes, e.address,
+            ));
+        }
+        true
+    })
+    .unwrap();
+    bus.tick_dma();
+    assert_ne!(bus.read32(DMA_BASE + 12, 0) & CTRL_WRITE_ERROR, 0);
+    assert!(!bus.bus_fault(0));
+    bus.read32(PORT, 0);
+    bus.accessctrl.contexts[1] = Access::core(1, false, false);
+    bus.write16(PORT + 0x2000, 1, 1);
+    bus.tick_mmio(1);
+    assert_eq!(bus.stop_observing().unwrap().dropped, 0);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            (Master::Dma(0), true, true, Some(true), true, 4, PORT),
+            (Master::Debugger, false, true, Some(true), false, 4, PORT),
+            (
+                Master::Cpu(1),
+                true,
+                false,
+                Some(false),
+                false,
+                2,
+                PORT + 0x2000
+            )
+        ]
+    );
+}

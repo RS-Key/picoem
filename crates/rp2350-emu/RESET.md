@@ -8,7 +8,16 @@ The serial Arm model uses the [RP2350 datasheet](https://datasheets.raspberrypi.
 Calling `Emulator::reset` alone still uses the original warm-start path.
 `Cause::domains` separates reset cause from the state selected by a
 host. `Bus::restore_scratch` transfers the built-in registers only.
-A mount owns its own register state.
+A mount owns its own register state. For soft watchdog experiments
+`domains_with_wdsel` resolves the OTP stage from bit 1 of PSM.WDSEL
+(Table 564). With no selection the state remains unknown. This choice
+does not resolve the ordering of an in-progress programming pulse.
+
+The serial observer reports a separate `Mmio` completion after a mount
+handles a transaction. It includes the effective master, privilege,
+security, address, width, direction and device fault. An ACCESSCTRL
+denial before dispatch has no device completion. Ticks have no issuer.
+No register values are recorded.
 
 | Domain | Power on | Soft watchdog | SYSRESETREQ on CPU 0 | Reset CPU 1 | POWMAN resets PSM | Core power down |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -18,6 +27,7 @@ A mount owns its own register state.
 | POWMAN BOOTDIS, §7.2 | clear | retain | retain | retain | latch | retain |
 | OTP BOOTDIS, OTP register 0x160 | clear | retain | retain | retain | retain | latch |
 | OTP software locks, Table 1452 | reload | depends on WDSEL | retain | retain | reload | reload |
+| OTP controller and entered keys | clear | depends on WDSEL | retain | retain | clear | clear |
 | BOOTRAM locks, §7.4 and BOOTRAM 0x800–0x828 | clear | depends on WDSEL | retain | retain | clear | clear |
 | BOOTRAM data and SRAM0–9, Tables 560 and 564 | fresh | unknown | retain | retain | unknown | unknown |
 | CPU state, §7.4 | both reset | both reset in this profile | CPU 0 | CPU 1 | both reset | both reset |

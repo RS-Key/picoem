@@ -52,7 +52,7 @@ impl Security {
     pub fn channel_access(&self, channel: usize) -> Access {
         let attrs = self.channel_level(channel);
         Access {
-            master: Master::Dma,
+            master: Master::Dma(channel as u8),
             secure: attrs & 2 != 0,
             privileged: attrs & 1 != 0,
         }

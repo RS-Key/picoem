@@ -11,7 +11,7 @@ const REGISTER_COUNT: usize = 0xec / 4;
 pub(crate) enum Master {
     Core0,
     Core1,
-    Dma,
+    Dma(u8),
     Debugger,
 }
 
@@ -108,7 +108,7 @@ impl AccessCtrl {
         self.generation = self.generation.wrapping_add(1);
         let access = self.effective(access);
         let offset = addr & 0xfff & !3;
-        if !access.privileged || access.master == Master::Dma {
+        if !access.privileged || matches!(access.master, Master::Dma(_)) {
             return Write::BusError;
         }
         let gpio_mask = matches!(offset, 0x0c | 0x10);
@@ -118,7 +118,7 @@ impl AccessCtrl {
         let master_bit = match access.master {
             Master::Core0 => 1,
             Master::Core1 => 2,
-            Master::Dma => 4,
+            Master::Dma(_) => 4,
             Master::Debugger => 8,
         };
         if self.registers[0] & master_bit != 0 {
@@ -224,7 +224,7 @@ impl AccessCtrl {
         let master_bit = match access.master {
             Master::Core0 => 0x10,
             Master::Core1 => 0x20,
-            Master::Dma => 0x40,
+            Master::Dma(_) => 0x40,
             Master::Debugger => 0x80,
         };
         let privileged_bit = if access.secure { 8 } else { 2 };

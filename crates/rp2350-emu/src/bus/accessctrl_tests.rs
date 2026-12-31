@@ -26,7 +26,7 @@ fn defaults_match_the_hardware_privilege_and_master_filters() {
     assert!(!policy.permitted(
         0x400f_0000,
         Access {
-            master: Master::Dma,
+            master: Master::Dma(0),
             ..S
         }
     ));
@@ -172,7 +172,7 @@ fn unprivileged_and_dma_writes_fault_even_when_the_master_is_locked() {
             USB_PERMISSION,
             PASSWORD | 0xff,
             Access {
-                master: Master::Dma,
+                master: Master::Dma(0),
                 ..S
             }
         ),
