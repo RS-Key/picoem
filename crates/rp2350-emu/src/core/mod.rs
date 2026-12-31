@@ -405,6 +405,8 @@ impl CortexM33 {
                 .into_boxed_slice()
                 .try_into()
                 .expect("length matches DECODE_CACHE_SIZE by construction");
+        let nmi = Arc::clone(&atomics.nmi[usize::from(core_id)]);
+        nmi.reset();
         Self {
             regs: Registers::new(),
             cycles: 0,
@@ -416,7 +418,10 @@ impl CortexM33 {
             dcp_status: 0,
             secure: true,
             atomics,
-            ppb: Ppb::default(),
+            ppb: Ppb {
+                nmi,
+                ..Ppb::default()
+            },
             exclusive_address: None,
             did_write_this_quantum: false,
             sio_local: PerCoreSio::default(),
@@ -844,6 +849,31 @@ impl CortexM33 {
         self.atomics.is_wfe_waiting(self.core_id as usize)
     }
 
+    pub(crate) fn wake_for_interrupt_or_event(&self) {
+        let i = usize::from(self.core_id);
+        if self.atomics.is_wfe_waiting(i)
+            && (self.atomics.event_flag_consume(i)
+                || self.wfe_wakeup_pending(self.atomics.irq_pending_load(i)))
+        {
+            self.atomics.clear_wfe_waiting(i);
+        }
+        // Host calls and reboots must keep their arguments until serviced.
+        if self.is_halted()
+            && self.rom_call_pending.is_none()
+            && !self.bootrom_hook_fired
+            && self.wfi_wakeup_pending()
+        {
+            self.atomics.clear_halted(i);
+        }
+    }
+
+    fn wfi(&mut self) -> u32 {
+        if !self.wfi_wakeup_pending() {
+            self.atomics.set_halted(self.core_id as usize);
+        }
+        1
+    }
+
     /// Execute WFE hint. If event_flag is pending, consume it and continue.
     /// Otherwise, enter WFE sleep. Phase 3 Stage 1: the event_flag state
     /// lives on `CoreAtomics`; we consume with an AcqRel swap-to-false
@@ -929,6 +959,13 @@ impl CortexM33 {
             return 0;
         }
         let result = {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Read,
+                addr,
+                4,
+                self.secure,
+            );
             self.counters.classify_access(addr, false);
             if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
                 let val = self.ppb_read32(addr);
@@ -961,6 +998,13 @@ impl CortexM33 {
             return;
         }
         {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Write,
+                addr,
+                4,
+                self.secure,
+            );
             self.counters.classify_access(addr, true);
             // Phase 0b.2: any data-side write invalidates a peer core's
             // exclusive monitor. `Emulator::step` snoops this flag after the
@@ -995,6 +1039,13 @@ impl CortexM33 {
             return 0;
         }
         let result = {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Read,
+                addr,
+                2,
+                self.secure,
+            );
             self.counters.classify_access(addr, false);
             if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
                 // ARMv8-M: halfword PPB accesses are UNPREDICTABLE (word-only
@@ -1045,6 +1096,13 @@ impl CortexM33 {
             return;
         }
         {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Write,
+                addr,
+                2,
+                self.secure,
+            );
             self.counters.classify_access(addr, true);
             // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
             self.did_write_this_quantum = true;
@@ -1090,6 +1148,13 @@ impl CortexM33 {
             return 0;
         }
         let result = {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Read,
+                addr,
+                1,
+                self.secure,
+            );
             self.counters.classify_access(addr, false);
             if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
                 // PPB registers are word-access-only; byte reads return 0 —
@@ -1142,6 +1207,13 @@ impl CortexM33 {
             return;
         }
         {
+            bus.observe(
+                self.core_id,
+                crate::observe::Kind::Write,
+                addr,
+                1,
+                self.secure,
+            );
             self.counters.classify_access(addr, true);
             // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
             self.did_write_this_quantum = true;
@@ -1617,3 +1689,6 @@ mod security_tests;
 #[cfg(test)]
 #[path = "nested_fp_tests.rs"]
 mod nested_fp_tests;
+
+#[cfg(test)]
+mod mask_tests;

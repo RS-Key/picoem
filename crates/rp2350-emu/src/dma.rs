@@ -1058,10 +1058,28 @@ impl Dma {
         let old_fault = bus.bus_fault(0);
         let old_address = bus.bus_fault_addr(0);
         bus.clear_bus_fault(0);
+        if bus.observer.is_some() {
+            bus.record(
+                crate::observe::Master::Dma(ch_idx as u8),
+                crate::observe::Kind::Read,
+                read_addr,
+                size,
+                access.secure,
+            );
+        }
         let read = self.dma_routed_read(read_addr, size, bus, access);
         let error = if read.is_err() || bus.bus_fault(0) {
             Some(CTRL_READ_ERROR)
         } else {
+            if bus.observer.is_some() {
+                bus.record(
+                    crate::observe::Master::Dma(ch_idx as u8),
+                    crate::observe::Kind::Write,
+                    write_addr,
+                    size,
+                    access.secure,
+                );
+            }
             let written = self.dma_routed_write(write_addr, read.unwrap_or(0), size, bus, access);
             (written.is_err() || bus.bus_fault(0)).then_some(CTRL_WRITE_ERROR)
         };
@@ -1535,8 +1553,23 @@ mod tests {
         let ctrl = make_ctrl(true, 2, true, true, 63, 0, 0, false);
         bus.write32(DMA_BASE + 0x0C, ctrl, 0);
 
-        // Tick once — should complete the transfer
+        use crate::observe::{Kind, Master};
+        bus.start_observing(move |e| {
+            assert_eq!(e.master, Master::Dma(0));
+            assert_eq!(
+                (e.kind, e.address),
+                if e.sequence == 1 {
+                    (Kind::Read, src)
+                } else {
+                    (Kind::Write, dst)
+                }
+            );
+            assert_eq!(e.bytes, 4);
+            true
+        })
+        .unwrap();
         bus.tick_dma();
+        assert_eq!(bus.stop_observing().unwrap().offered, 2);
 
         assert_eq!(bus.read32(dst, 0), 0xCAFE_BABE);
         // BUSY should be clear

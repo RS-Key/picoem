@@ -6,7 +6,7 @@
 //! |--------|-------------|--------|------------------------------------|
 //! | `0x00` | `CTRL`      | RW     | `ENABLE` (bit 30), `PAUSE_JTAG` (bit 24), `PAUSE_DBG0` (bit 25), `PAUSE_DBG1` (bit 26), `TRIGGER` (bit 31), `TIME[23:0]` countdown (RO mirror). |
 //! | `0x04` | `LOAD`      | W      | Sets countdown. Reads as the last LOAD value (harmless). |
-//! | `0x08` | `REASON`    | RO     | Force / timer reason bits. Stubbed; V5 does not decode. |
+//! | `0x08` | `REASON`    | RO     | Force / timer reason bits. Set by reset cause. |
 //! | `0x0C` | `SCRATCH0`  | RW     | Persistent across reset.           |
 //! | `0x10` | `SCRATCH1`  | RW     |                                    |
 //! | `0x14` | `SCRATCH2`  | RW     |                                    |
@@ -68,6 +68,7 @@ const CTRL_TIME_MASK: u32 = 0x00FF_FFFF;
 const CTRL_WRITABLE_MASK: u32 = !CTRL_TIME_MASK;
 
 /// WATCHDOG register block.
+#[derive(Clone)]
 pub struct WatchdogRegs {
     /// Stored CTRL bits — writable subset only (firmware can't set TIME).
     ctrl: u32,
@@ -75,10 +76,32 @@ pub struct WatchdogRegs {
     time: u32,
     /// Last LOAD value (for completeness; writing LOAD reloads `time`).
     load: u32,
-    /// REASON register. Stubbed to 0 in V5.
+    /// REASON register. Zero on power-up.
     reason: u32,
     /// SCRATCH0..7 — persist across watchdog-reset per the datasheet.
     scratch: [u32; SCRATCH_COUNT],
+}
+
+use crate::reset::{Cause, Effect};
+
+impl WatchdogRegs {
+    /// Restore the selected scratch domain and the read-only REASON register.
+    pub fn restart_from(&mut self, old: &Self, cause: Cause) {
+        if matches!(cause, Cause::Core1 | Cause::SysResetReq) {
+            *self = old.clone();
+        } else {
+            *self = Self::new();
+            if cause.domains().watchdog == Effect::Retain {
+                self.scratch = old.scratch;
+            }
+        }
+        self.reason = match cause {
+            Cause::WatchdogTimer => 1,
+            Cause::WatchdogForce => 2,
+            Cause::Core1 => old.reason,
+            _ => 0,
+        };
+    }
 }
 
 impl WatchdogRegs {
@@ -126,11 +149,7 @@ impl WatchdogRegs {
                 self.time = self.load;
                 false
             }
-            REASON_OFFSET => {
-                // RO in practice; accept alias-clear for firmware W1C if any.
-                apply_alias_rmw(&mut self.reason, value, alias);
-                false
-            }
+            REASON_OFFSET => false,
             _ if Self::is_scratch(offset) => {
                 let idx = Self::scratch_index(offset);
                 apply_alias_rmw(&mut self.scratch[idx], value, alias);

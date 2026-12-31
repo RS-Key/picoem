@@ -131,13 +131,9 @@ mod tests {
     use super::*;
     use rp2350_emu::{Config, EmulatorBuilder};
 
-    /// PIO out-of-reset bit in the RESETS.RESET register.
-    ///
-    /// RESETS bit layout (see `rp2350_emu/src/bus/peripherals.rs`): bit 15 =
-    /// PIO0, bit 16 = PIO1, bit 17 = PIO2. We clear all three so the
-    /// `pio[b].read32` path behaves.
+    use rp2350_emu::bus::{RESET_PIO0, RESET_PIO1, RESET_PIO2};
     const RESETS_RESET_OFFSET: u32 = 0x4002_0000;
-    const PIO_RESET_MASK: u32 = (1 << 15) | (1 << 16) | (1 << 17);
+    const PIO_RESET_MASK: u32 = (1 << RESET_PIO0) | (1 << RESET_PIO1) | (1 << RESET_PIO2);
 
     fn new_bus() -> rp2350_emu::Emulator {
         // Build an emulator so we can use its `Bus` — the bus alone can't

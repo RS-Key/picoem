@@ -301,6 +301,13 @@ impl CortexM33 {
         if is_wide && !self.check_fetch(pc, 4, bus) {
             return 1;
         }
+        bus.observe(
+            self.core_id,
+            crate::observe::Kind::Fetch,
+            pc,
+            if is_wide { 4 } else { 2 },
+            self.secure,
+        );
         let is_pure = entry.is_pure();
         let flag_only = entry.is_flag_only();
 

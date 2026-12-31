@@ -433,12 +433,13 @@ impl CortexM33 {
 
     /// Whether [`Self::step`] would take an exception now.
     pub(crate) fn exception_due(&self) -> bool {
-        use crate::bus::ppb::{ICSR_NMIPENDSET, ICSR_PENDSTSET, ICSR_PENDSVSET};
+        use crate::bus::ppb::{ICSR_PENDSTSET, ICSR_PENDSVSET};
         use std::sync::atomic::Ordering::Relaxed;
-        let system = ICSR_NMIPENDSET | ICSR_PENDSTSET | ICSR_PENDSVSET;
+        let system = ICSR_PENDSTSET | ICSR_PENDSVSET;
         let (pending, enabled) = (&self.ppb.nvic_ispr, &self.ppb.nvic_iser);
         let mut external = pending.iter().zip(enabled);
-        (self.ppb.icsr & system != 0
+        (self.ppb.nmi_pending()
+            || self.ppb.icsr & system != 0
             || external.any(|(p, e)| p.load(Relaxed) & e.load(Relaxed) != 0))
             && self.wfe_wakeup_pending(0)
     }
@@ -458,7 +459,11 @@ impl CortexM33 {
     /// Run decoded blocks until `target` cycles or the first instruction that
     /// [`Self::step`] has to execute. The caller has taken pending exceptions.
     pub(crate) fn run_blocks(&mut self, bus: &mut Bus, target: u64) {
-        if !self.fast_ready() || self.cycles >= target || bus.mmio_trace_enabled {
+        if !self.fast_ready()
+            || self.cycles >= target
+            || bus.mmio_trace_enabled
+            || bus.observer.is_some()
+        {
             return;
         }
         let mut fast = std::mem::take(&mut self.fast).unwrap_or_else(|| Box::new(Fast::new()));

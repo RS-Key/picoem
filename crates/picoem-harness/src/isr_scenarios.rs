@@ -1259,7 +1259,7 @@ const IMAGE_IRQ_PRIORITY_PREEMPT: [u8; IRQ_IMAGE_SIZE] = build_image_irq(
 // POWMAN TIMER IRQ scenario (Coverage Gap Fill V11 §3.2)
 // ---------------------------------------------------------------------------
 //
-// `powman_match_irq_timer_line_45` — release POWMAN from reset, program
+// `powman_match_irq_timer_line_45` — program
 // AON alarm = 100, enable `TIMER.RUN | TIMER.ALARM_ENAB`, enable NVIC
 // line 45 (bank 1 bit 13). Handler writes `0xCAFE_BABE` to
 // `ISR_MAILBOX_CYCCNT` (pre-seeded to 0 by the runner — see
@@ -1335,7 +1335,7 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
     0xCAFE, //  [13] lit: 0xCAFEBABE high
 ];
 
-/// POWMAN scenario main — release POWMAN, program alarm = 100, enable
+/// POWMAN scenario main — program alarm = 100, enable
 /// TIMER.RUN | TIMER.ALARM_ENAB, enable NVIC IRQ 45.
 ///
 /// **POWMAN password requirement.** Per pico-sdk at the pinned commit
@@ -1347,7 +1347,7 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
 /// the upper halfword: `0x5AFE_0064` and `0x5AFE_0012`. On silicon
 /// POWMAN stores only the low 16 bits; the emulator mirrors this by
 /// masking password-gated writes to `value & 0xFFFF` (see
-/// `peripherals::powman::PowmanRegs::write32`). RESETS and NVIC writes
+/// `peripherals::powman::PowmanRegs::write32`). NVIC writes
 /// do NOT require the password.
 ///
 /// All constants live in the literal pool starting at halfword [20]
@@ -1357,15 +1357,12 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
 ///
 /// V12 §3.2: silicon gates NVIC line 45 on `INTE.TIMER`. Three
 /// instructions added at hw[9..11] write `POWMAN_INTE = 0x5AFE_0002`
-/// before the NVIC ISER1 enable. Existing pre-NVIC instruction slots
-/// hw[0..8] are unchanged in shape; their LDR `imm8` fields are
+/// before the NVIC ISER1 enable. The LDR `imm8` fields are
 /// recomputed because the literal pool shifted by 4 halfwords (from
 /// hw[16..31] to hw[20..35]). New literals append at hw[36..39].
 ///
 /// ```text
-///   [ 0] ldr  r4, [pc, #36]      ; r4 = 1 << 17  (RESET_POWMAN)
-///   [ 1] ldr  r5, [pc, #40]      ; r5 = RESETS_RESET_CLR = 0x4002_3000
-///   [ 2] str  r4, [r5]           ; release POWMAN
+///   [0..2] nop                   ; preserve the alignment of the literal pool
 ///   [ 3] ldr  r4, [pc, #40]      ; r4 = 100 | password = 0x5AFE_0064
 ///   [ 4] ldr  r5, [pc, #40]      ; r5 = POWMAN_ALARM_TIME_15TO0
 ///   [ 5] str  r4, [r5]           ; ALARM = 100
@@ -1382,8 +1379,7 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
 ///   [16] bkpt #0                 ; safety (unreachable if IRQ fires)
 ///   [17..19] nop                 ; padding (keep literal pool word-
 ///                                ;          aligned at hw[20] = 0x1A8)
-///   [20..21] lit: 1 << 17                  0x0002_0000
-///   [22..23] lit: RESETS_RESET_CLR         0x4002_3000
+///   [20..23] unused
 ///   [24..25] lit: 100 + POWMAN password    0x5AFE_0064
 ///   [26..27] lit: POWMAN_ALARM_TIME_15TO0  0x4010_0084
 ///   [28..29] lit: RUN|ALARM_ENAB + pwd     0x5AFE_0012
@@ -1396,10 +1392,6 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
 ///
 /// Literal-pool math at `IRQ_MAIN_OFFSET = 0x180`. Each LDR (T1)
 /// encodes `imm8 = (target - (PC & ~3)) / 4` where PC = inst_addr + 4.
-///   hw[ 0] at 0x180: PC=0x184, Align=0x184, target hw[20]=0x1A8
-///          → offset 0x24 = 36 → imm8=9  → `0x4C09`
-///   hw[ 1] at 0x182: PC=0x186, Align=0x184, target hw[22]=0x1AC
-///          → offset 0x28 = 40 → imm8=10 → `0x4D0A`
 ///   hw[ 3] at 0x186: PC=0x18A, Align=0x188, target hw[24]=0x1B0
 ///          → offset 0x28 = 40 → imm8=10 → `0x4C0A`
 ///   hw[ 4] at 0x188: PC=0x18C, Align=0x18C, target hw[26]=0x1B4
@@ -1417,9 +1409,7 @@ const HANDLER_POWMAN_SENTINEL: [u16; 14] = [
 ///   hw[13] at 0x19A: PC=0x19E, Align=0x19C, target hw[34]=0x1C4
 ///          → offset 0x28 = 40 → imm8=10 → `0x4D0A`
 const MAIN_IRQ_POWMAN: [u16; 40] = [
-    0x4C09, // [ 0] ldr  r4, [pc, #36]    — r4 = 1 << 17
-    0x4D0A, // [ 1] ldr  r5, [pc, #40]    — r5 = RESETS_RESET_CLR
-    0x602C, // [ 2] str  r4, [r5]         — release POWMAN
+    0xBF00, 0xBF00, 0xBF00, // [0..2] Preserve literal offsets. POWMAN is always on.
     0x4C0A, // [ 3] ldr  r4, [pc, #40]    — r4 = 100 | pwd
     0x4D0A, // [ 4] ldr  r5, [pc, #40]    — r5 = POWMAN_ALARM_TIME_15TO0
     0x602C, // [ 5] str  r4, [r5]
@@ -1437,10 +1427,7 @@ const MAIN_IRQ_POWMAN: [u16; 40] = [
     0xBF00, // [17] nop
     0xBF00, // [18] nop
     0xBF00, // [19] nop                   — pad to keep hw[20] word-aligned
-    0x0000, // [20] lit: 1 << 17 low  = 0x0002_0000 & 0xFFFF
-    0x0002, // [21] lit: 1 << 17 high = 0x0002_0000 >> 16
-    0x3000, // [22] lit: RESETS_RESET_CLR low  = 0x4002_3000 & 0xFFFF
-    0x4002, // [23] lit: RESETS_RESET_CLR high
+    0, 0, 0, 0,      // [20..23] Unused pool words.
     0x0064, // [24] lit: (100 | POWMAN password) low  = 0x5AFE_0064 & 0xFFFF
     0x5AFE, // [25] lit: (100 | POWMAN password) high = 0x5AFE_0064 >> 16
     0x0084, // [26] lit: POWMAN_ALARM_TIME_15TO0 low
@@ -1715,7 +1702,7 @@ pub const SCENARIOS: &[IsrScenario] = &[
         observe: OBS_EXT_IRQ_PRIORITY_PREEMPT,
     },
     // Coverage Gap Fill V11 §3.2: POWMAN AON match fires IRQ 45. Main
-    // releases POWMAN from reset, programs ALARM=100 + TIMER.{RUN,
+    // programs ALARM=100 + TIMER.{RUN,
     // ALARM_ENAB}, enables NVIC line 45 in bank 1. Handler writes
     // 0xCAFE_BABE to ISR_MAILBOX_CYCCNT (pre-seeded 0 by the runner —
     // see the HANDLER_POWMAN_SENTINEL docs). The scenario also runs on
@@ -2930,9 +2917,7 @@ mod tests {
             // Password-gated POWMAN writes carry `0x5AFE` in bits [31:16]
             // per pico-sdk `powman.h` (commit a1438dff); silicon drops
             // writes without it and the emulator masks bits [31:16] off
-            // on store. RESETS/NVIC writes are not password-gated.
-            0x0002_0000, // 1 << RESET_POWMAN (bit 17)
-            0x4002_3000, // RESETS_RESET_CLR alias
+            // on store. NVIC writes are not password-gated.
             0x5AFE_0064, // ALARM value (100 dec) + POWMAN password
             0x4010_0084, // POWMAN_ALARM_TIME_15TO0
             0x5AFE_0012, // TIMER.RUN | TIMER.ALARM_ENAB + POWMAN password

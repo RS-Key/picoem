@@ -9,8 +9,13 @@ pub mod dma;
 pub mod dreq;
 pub mod irq;
 pub mod memory;
+mod nmi;
+#[cfg(test)]
+mod nmi_tests;
+pub mod observe;
 pub mod peripherals;
 pub mod pio;
+pub mod reset;
 pub mod sio;
 pub mod threaded;
 
@@ -1176,31 +1181,8 @@ impl Emulator {
     pub(crate) fn wake_checks(&mut self) {
         match &mut self.cores {
             Cores::Arm(arm) => {
-                for i in 0..2 {
-                    // WFE wake: event flag clears WFE sleep. Consume
-                    // (AcqRel swap to false) pairs with `sev_both`'s
-                    // Release. A pending exception that would preempt is
-                    // an ARMv8-M wake-up event too; it leaves the flag.
-                    if self.bus.atomics.is_wfe_waiting(i)
-                        && (self.bus.atomics.event_flag_consume(i)
-                            || arm[i].wfe_wakeup_pending(self.bus.atomics.irq_pending_load(i)))
-                    {
-                        self.bus.atomics.clear_wfe_waiting(i);
-                    }
-                    // WFI wake: enabled pending IRQ clears WFI sleep.
-                    // The peek is non-consuming; the next step() will
-                    // merge via `take_irq_pending`.
-                    // IRQs wake WFI. A ROM call waits for the host, and a reboot
-                    // must keep its flags in r0 until the host handles it.
-                    if self.bus.atomics.is_halted(i)
-                        && arm[i].rom_call_pending.is_none()
-                        && !arm[i].bootrom_hook_fired
-                    {
-                        let pending = self.bus.atomics.irq_pending_load(i);
-                        if pending != 0 && arm[i].ppb.any_pending_enabled(pending) {
-                            self.bus.atomics.clear_halted(i);
-                        }
-                    }
+                for cpu in arm {
+                    cpu.wake_for_interrupt_or_event();
                 }
             }
             Cores::RiscV(cs) => {
@@ -1580,7 +1562,7 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64, blocks: bo
                 let pending = bus.atomics.take_irq_pending(core_id);
                 cs[core_id].ppb.merge_irq_pending(pending);
             }
-            if blocks && !cs[core_id].exception_due() {
+            if blocks && bus.observer.is_none() && !cs[core_id].exception_due() {
                 cs[core_id].run_blocks(bus, target);
                 if cs[core_id].cycles >= target {
                     break;

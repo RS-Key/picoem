@@ -33,6 +33,7 @@
 //! | `0x78..0x84` | `ALARM_TIME_*`  | R/W    | 64-bit match target        |
 //! | `0x88`  | `TIMER`               | R/W    | RUN (bit 1), ALARM_ENAB    |
 //! |         |                       |        | (bit 4), ALARM W1C (6)     |
+//! | `0xA8`  | `BOOTDIS`             | mixed  | NEXT sets, NOW clears on 1 |
 //! | `0xE0`  | `INTR`                | RO     | TIMER = bit 1              |
 //! | `0xE4`  | `INTE`                | R/W    | TIMER = bit 1              |
 //! | `0xE8`  | `INTF`                | R/W    | TIMER = bit 1              |
@@ -44,7 +45,7 @@
 //!
 //! Password-gated offsets require bits [31:16] == `0x5AFE` on every
 //! write. Currently gated: `SET_TIME_*`, `ALARM_TIME_*`, `TIMER`,
-//! `INTE`, `INTF`. A wrong-password write is dropped (no target
+//! `BOOTDIS`, `INTE`, `INTF`. A wrong-password write is dropped (no target
 //! register mutation) and latches `BADPASSWD` bit 0 at offset 0x00.
 //! `BADPASSWD` is itself not password-gated: any write with bit 0 set
 //! clears the latch (W1C), any other write is inert. V13 scope does
@@ -135,6 +136,10 @@ pub const VREG_STS_OFFSET: u32 = 0x08;
 pub const VREG_OFFSET: u32 = 0x0C;
 /// POWMAN `ARCHSEL` — emulator-only warn-once tripwire (HLD §10).
 pub const ARCHSEL_OFFSET: u32 = 0x20;
+/// POWMAN BOOTDIS, RP2350 register table 552.
+pub const BOOTDIS_OFFSET: u32 = 0xa8;
+const BOOTDIS_NEXT: u32 = 2;
+const BOOTDIS_NOW: u32 = 1;
 
 /// `SET_TIME_15TO0` — writes to `SET_TIME_*` seed the running COUNT.
 pub const SET_TIME_15TO0_OFFSET: u32 = 0x6C;
@@ -224,6 +229,7 @@ pub struct PowmanRegs {
     vreg: u32,
     /// Emulator-only `ARCHSEL` (see module doc).
     archsel: u32,
+    bootdis: u32,
     /// 64-bit running AON count — HLD §3.2 `AON_COUNT`.
     aon_count: u64,
     /// 64-bit alarm target — HLD §3.2 `AON_MATCH`.
@@ -263,6 +269,7 @@ impl PowmanRegs {
             vreg_sts: 0,
             vreg: 0,
             archsel: ARCHSEL_ARM,
+            bootdis: 0,
             aon_count: 0,
             aon_match: 0,
             timer: 0,
@@ -283,6 +290,7 @@ impl PowmanRegs {
             VREG_STS_OFFSET => self.vreg_sts,
             VREG_OFFSET => self.vreg,
             ARCHSEL_OFFSET => self.archsel,
+            BOOTDIS_OFFSET => self.bootdis,
 
             READ_TIME_LOWER_OFFSET => self.aon_count as u32,
             READ_TIME_UPPER_OFFSET => (self.aon_count >> 32) as u32,
@@ -346,6 +354,12 @@ impl PowmanRegs {
             VREG_STS_OFFSET => apply_alias_rmw(&mut self.vreg_sts, value, alias),
             VREG_OFFSET => apply_alias_rmw(&mut self.vreg, value, alias),
 
+            BOOTDIS_OFFSET => {
+                let mut write = self.bootdis;
+                apply_alias_rmw(&mut write, value, alias);
+                // NEXT is set-only. NOW is write-one-to-clear.
+                self.bootdis = (self.bootdis & !(write & BOOTDIS_NOW)) | (write & BOOTDIS_NEXT);
+            }
             ARCHSEL_OFFSET => {
                 apply_alias_rmw(&mut self.archsel, value, alias);
                 if self.archsel != ARCHSEL_ARM && !self.warned_archsel {
@@ -576,6 +590,31 @@ impl PowmanRegs {
         0
     }
 
+    pub(crate) fn restore_scratch(&mut self, old: &Self, domains: crate::reset::Domains) {
+        use crate::reset::Effect;
+        // DS-3 Tables 554 and 555. The twelve full-width words are contiguous.
+        for offset in (0xb0..=0xdc).step_by(4) {
+            let word = if domains.aon == Effect::Retain {
+                old.read32(offset)
+            } else {
+                0
+            };
+            self.other.insert(offset, word);
+        }
+        self.bootdis = if domains.powman_bootdis == Effect::Clear {
+            0
+        } else {
+            old.bootdis
+        };
+        if domains.powman_bootdis == Effect::Latch {
+            self.latch_bootdis_on_psm_reset();
+        }
+    }
+
+    pub(crate) fn latch_bootdis_on_psm_reset(&mut self) {
+        self.bootdis = (self.bootdis & BOOTDIS_NOW) | ((self.bootdis & BOOTDIS_NEXT) >> 1);
+    }
+
     /// Reset to post-power-on state. Called from [`crate::Emulator::reset`]
     /// to quiesce COUNT/MATCH/TIMER/INTR on warm reset. Mirrors the
     /// Stage 3 GLITCH_DETECTOR reset pattern.
@@ -592,9 +631,8 @@ impl Default for PowmanRegs {
 
 /// Offsets requiring the POWMAN password in bits [31:16] (V13 Stage 1).
 /// Writes with a wrong password to these offsets are silently dropped
-/// and latch [`BADPASSWD_BIT`]. V13 scope is conservative — only the
-/// offsets previously masking off their upper 16 bits are gated. A
-/// future stage can widen this to VREG / ARCHSEL once silicon confirms.
+/// and latch [`BADPASSWD_BIT`]. VREG and ARCHSEL still use the
+/// original unrestricted model.
 #[inline]
 fn is_password_gated(offset: u32) -> bool {
     matches!(
@@ -608,6 +646,7 @@ fn is_password_gated(offset: u32) -> bool {
             | ALARM_TIME_47TO32_OFFSET
             | ALARM_TIME_63TO48_OFFSET
             | TIMER_OFFSET
+            | BOOTDIS_OFFSET
             | INTE_OFFSET
             | INTF_OFFSET
     )

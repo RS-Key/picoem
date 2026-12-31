@@ -1,3 +1,4 @@
+use crate::nmi::{MASK0, MASK1, NmiInput};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 // FPCCR bit positions (DDI0553 §D1.2.32). Public so other crate modules
@@ -168,6 +169,7 @@ pub struct Ppb {
     pub sfar: u32,
     pub cpacr: u32, // Coprocessor Access Control (0xE000ED88)
     pub icsr: u32,  // Interrupt Control/State (0xE000ED04)
+    pub(crate) nmi: std::sync::Arc<NmiInput>,
 
     // FP extension registers (Phase 7 Stage B — DDI0553 §D1.2.32-34)
     //
@@ -295,6 +297,7 @@ impl Default for Ppb {
             sfar: 0,
             cpacr: 0x00F0_0000, // CP10/11 (FPU) full access
             icsr: 0,
+            nmi: Default::default(),
             // ASPEN=1 (auto FP context save), LSPEN=1 (lazy enabled).
             fpccr: 0xC000_0000,
             fpcar: 0,
@@ -344,7 +347,19 @@ impl Ppb {
         }
     }
 
+    pub(crate) fn nmi_pending(&self) -> bool {
+        self.icsr & ICSR_NMIPENDSET != 0 || self.nmi.pending()
+    }
+
+    pub(crate) fn acknowledge_nmi(&mut self) {
+        self.icsr &= !ICSR_NMIPENDSET;
+        self.nmi.acknowledge();
+    }
+
     pub fn read32(&mut self, addr: u32) -> u32 {
+        if matches!(addr, MASK0 | MASK1) {
+            return self.nmi.read(addr);
+        }
         match addr & 0xFFFF {
             // ICTR — Interrupt Controller Type: 64 external IRQ lines
             0xE004 => 1,
@@ -403,7 +418,14 @@ impl Ppb {
             0xED00 => 0x411F_D210,
 
             // ICSR
-            0xED04 => self.icsr,
+            0xED04 => {
+                self.icsr
+                    | if self.nmi.pending() {
+                        ICSR_NMIPENDSET
+                    } else {
+                        0
+                    }
+            }
 
             // VTOR
             0xED08 => self.vtor,
@@ -485,6 +507,10 @@ impl Ppb {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
+        if matches!(addr, MASK0 | MASK1) {
+            self.nmi.write(addr, val);
+            return;
+        }
         match addr & 0xFFFF {
             // SYST_CSR — preserve COUNTFLAG (read-clears only), accept the
             // other configuration bits. TODO: CLKSOURCE=0 ref-clock scaling.
@@ -700,6 +726,10 @@ impl Ppb {
     /// ITNS, HFSR/BFAR, AIRCR's Secure fields), NVIC state only for the
     /// interrupts that target Non-secure state; everything else shared.
     pub fn read32_ns(&mut self, addr: u32) -> u32 {
+        // Model the routes as Secure-only with BFHFNMINS clear.
+        if matches!(addr, MASK0 | MASK1) {
+            return 0;
+        }
         let off = addr & 0xFFFF;
         let ns_word = |w: usize| self.nvic_itns[w];
         match off {
@@ -721,6 +751,7 @@ impl Ppb {
                 let idx = ((off - 0xE400) / 4) as usize;
                 self.nvic_ipr.get(idx).copied().unwrap_or(0) & self.ns_ipr_lanes(idx)
             }
+            0xED04 if self.aircr & (1 << 13) == 0 => self.read32(addr) & !ICSR_NMIPENDSET,
             0xED08 => self.ns.vtor,
             0xED0C => self.aircr & !AIRCR_SECURE_ONLY,
             0xED10 => self.ns.scr,
@@ -745,6 +776,9 @@ impl Ppb {
 
     /// A write from Non-secure state; see [`Self::read32_ns`].
     pub fn write32_ns(&mut self, addr: u32, val: u32) {
+        if matches!(addr, MASK0 | MASK1) {
+            return;
+        }
         let off = addr & 0xFFFF;
         match off {
             0xE010 => {
@@ -780,10 +814,9 @@ impl Ppb {
             0xED04 => {
                 // NMIPENDSET is Secure unless AIRCR.BFHFNMINS; the Non-secure
                 // PendSV/SysTick pend bits are not modelled.
-                self.write32(
-                    addr,
-                    val & !(ICSR_NMIPENDSET | ICSR_PENDSVSET | ICSR_PENDSTSET),
-                );
+                if self.aircr & (1 << 13) != 0 {
+                    self.write32(addr, val & ICSR_NMIPENDSET);
+                }
             }
             0xED08 => self.ns.vtor = val & !0x7F,
             0xED0C => {

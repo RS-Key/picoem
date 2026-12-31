@@ -201,9 +201,8 @@ pub const RESET_PLL_SYS: u8 = 14;
 pub const RESET_PLL_USB: u8 = 15;
 /// RESETS bit for PWM.
 pub const RESET_PWM: u8 = 16;
-/// RESETS bit for POWMAN (RP2350 datasheet §2.14.3 RESETS_RESET table —
-/// slot between RESET_PWM = 16 and RESET_SPI0 = 18).
-pub const RESET_POWMAN: u8 = 17;
+/// RESETS.RESET.SHA256 on RP2350.
+pub const RESET_SHA256: u8 = 17;
 /// RESETS bit for SPI0.
 pub const RESET_SPI0: u8 = 18;
 /// RESETS bit for SPI1.
@@ -228,11 +227,8 @@ pub const RESET_USBCTRL: u8 = 28;
 /// Post-bootrom `RESETS.RESET` state — peripherals released by pico-sdk
 /// `runtime_init_bootrom_reset`. See HLD V5 §5.7.
 ///
-/// Held-in-reset bits (bits 0..=28 minus the released set) cover
-/// OTP, SHA256, TRNG, GLITCH_DETECTOR, POWMAN — blocks the emulator
-/// does not model; keeping them held means firmware that accidentally
-/// pokes those windows gets 0/noop via the Bus-level guard rather
-/// than the HashMap fallthrough.
+/// The built-in SHA256 block starts held in reset. POWMAN is outside
+/// this mask. Host-mounted devices have their own reset handling.
 pub const RESETS_POST_BOOTROM: u32 = {
     let released = (1u32 << RESET_PLL_SYS)
         | (1u32 << RESET_PLL_USB)
@@ -280,7 +276,7 @@ pub(crate) fn reset_bit_for_base(base: u32) -> Option<u8> {
         PADS_BANK0_BASE => Some(RESET_PADS_BANK0),
         DMA_BASE => Some(RESET_DMA),
         SYSCFG_BASE => Some(RESET_SYSCFG),
-        POWMAN_BASE => Some(RESET_POWMAN),
+        SHA256_BASE => Some(RESET_SHA256),
         USBCTRL_REGS_BASE | USBCTRL_DPRAM_BASE => Some(RESET_USBCTRL),
         _ => None,
     }
@@ -550,6 +546,7 @@ pub struct Bus {
     /// when `None`). Zero overhead when `false` — the hot path
     /// short-circuits before any formatting. Mirrors the rp2040_emu V7 idiom.
     pub mmio_trace_enabled: bool,
+    pub(crate) observer: Option<Box<crate::observe::Observer>>,
     /// Per-core, per-instruction PC snapshot. Indexed by the core id
     /// passed to `set_active_pc(pc, core)` so a core switch does not
     /// alias one core's decode PC onto the other. Set by the core's
@@ -582,6 +579,12 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// Apply only the POWMAN BOOTDIS latch effect of a PSM reset by POWMAN.
+    /// No other reset or power-domain changes are inferred.
+    pub fn latch_bootdis_on_psm_reset(&mut self) {
+        self.powman.latch_bootdis_on_psm_reset();
+    }
+
     /// Construct a stand-alone `Bus` with its own `CoreAtomics`. The
     /// returned atomics are not shared with any `CortexM33`; callers
     /// that build an `Emulator` should use [`Bus::with_atomics`] to
@@ -681,6 +684,7 @@ impl Bus {
             pending_cache_invalidations: Vec::with_capacity(16),
             pending_invalidation_regions: 0,
             mmio_trace_enabled: false,
+            observer: None,
             active_pc: [0; 2],
             mmio_trace_sink: None,
             reservation: [None, None],
@@ -807,7 +811,7 @@ impl Bus {
 
     // --- XIP SRAM helpers (0x1C00_0000..0x1C00_3FFF) ---
 
-    fn is_xip_sram(addr: u32) -> bool {
+    pub(crate) fn is_xip_sram(addr: u32) -> bool {
         (0x1C00_0000..0x1C00_4000).contains(&addr)
     }
 
@@ -815,7 +819,7 @@ impl Bus {
     /// `XIP_SRAM_BASE`..`XIP_SRAM_END`). The bootrom clears it with word
     /// stores before entering the USB bootloader. Same 16 KB as picoem's
     /// older 0x1C00_0000 scratch window.
-    fn is_xip_sram_window(addr: u32) -> bool {
+    pub(crate) fn is_xip_sram_window(addr: u32) -> bool {
         (0x13FF_C000..0x1400_0000).contains(&addr)
     }
 
@@ -1301,17 +1305,14 @@ impl Bus {
         // (datasheet §3.1.5, §3.1.6): high while a core's RX FIFO has data or
         // a sticky flag is set, or while one of its doorbells is rung.
         for core in 0..2 {
-            if self.sio.fifo_irq_level(core) {
-                self.assert_irq_core(core, IRQ_SIO_IRQ_FIFO);
-            }
-            if self.sio.doorbell_pending[core] != 0 {
-                self.assert_irq_core(core, IRQ_SIO_IRQ_BELL);
-            }
-            if self.sio_ns.fifo_irq_level(core) {
-                self.assert_irq_core(core, crate::irq::IRQ_SIO_IRQ_FIFO_NS);
-            }
-            if self.sio_ns.doorbell_pending[core] != 0 {
-                self.assert_irq_core(core, crate::irq::IRQ_SIO_IRQ_BELL_NS);
+            let levels = (u64::from(self.sio.fifo_irq_level(core)) << IRQ_SIO_IRQ_FIFO)
+                | (u64::from(self.sio.doorbell_pending[core] != 0) << IRQ_SIO_IRQ_BELL)
+                | (u64::from(self.sio_ns.fifo_irq_level(core)) << crate::irq::IRQ_SIO_IRQ_FIFO_NS)
+                | (u64::from(self.sio_ns.doorbell_pending[core] != 0)
+                    << crate::irq::IRQ_SIO_IRQ_BELL_NS);
+            self.atomics.nmi[core].sample_sio(levels);
+            if levels != 0 {
+                self.atomics.irq_pending[core].fetch_or(levels, Ordering::Release);
             }
         }
 
@@ -1345,9 +1346,7 @@ impl Bus {
         }
         // POWMAN — AON timer; advance COUNT and pend TIMER IRQ on match.
         // HLD "2026.04.17 - HLD - RP2350 Coverage Gap Fill V11.md" §3.2.
-        if !self.is_held_in_reset_bit(RESET_POWMAN) {
-            ext_irqs |= self.powman.advance(sys_clks, &self.clock_tree);
-        }
+        ext_irqs |= self.powman.advance(sys_clks, &self.clock_tree);
         self.raise_irqs_u64(ext_irqs);
 
         // Host-mounted devices (see `mmio_device`) tick after the
@@ -1578,6 +1577,9 @@ impl Bus {
     /// Returns how many bytes landed inside the backing.
     pub fn write_flash(&mut self, offset: u32, data: &[u8]) -> usize {
         let n = self.memory.xip_write(offset, data);
+        if let Some(observer) = &mut self.observer {
+            observer.flash(offset, n);
+        }
         self.pending_invalidation_regions |= invalidation_regions::XIP;
         n
     }
@@ -3844,6 +3846,25 @@ impl CoreBus for Bus {
     }
 
     #[inline(always)]
+    fn observe(
+        &mut self,
+        id: u8,
+        kind: crate::observe::Kind,
+        address: u32,
+        bytes: u32,
+        secure: bool,
+    ) {
+        if self.observer.is_some() {
+            self.record(
+                crate::observe::Master::Cpu(id),
+                kind,
+                address,
+                bytes,
+                secure,
+            );
+        }
+    }
+
     fn set_active_pc(&mut self, pc: u32, core: u8) {
         Bus::set_active_pc(self, pc, core)
     }

@@ -1208,6 +1208,7 @@ fn s65_adc_fcs_byte_write_non_w1c_lane_preserves_rw_bits() {
 /// Trigger ERR_WDATA_NOT_RDY by writing 17 WDATA words. After the 16th
 /// triggers a compress, the 17th sets the bit.
 fn establish_sha256_err_wdata(bus: &mut Bus) {
+    bus.write32(0x4002_3000, 1 << crate::bus::RESET_SHA256, 0);
     for _ in 0..17 {
         bus.write32(SHA256_WDATA, 0xDEAD_BEEF, 0);
     }

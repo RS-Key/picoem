@@ -784,13 +784,16 @@ impl CortexM33 {
             }
             0b0110 => {
                 // CPS: CPSIE/CPSID — affects PRIMASK/FAULTMASK
+                if self.regs.unprivileged_thread() {
+                    return 1;
+                }
                 let im = ((opcode >> 4) & 1) as u32;
-                let affect_i = opcode & (1 << 0) != 0; // bit 0 = I (PRIMASK)
-                let affect_f = opcode & (1 << 1) != 0; // bit 1 = F (FAULTMASK)
+                let affect_i = opcode & (1 << 1) != 0;
+                let affect_f = opcode & 1 != 0;
                 if affect_i {
                     self.regs.primask = im;
                 }
-                if affect_f {
+                if affect_f && (im == 0 || self.execution_priority() >= 0) {
                     self.regs.faultmask = im;
                 }
                 1
@@ -867,19 +870,7 @@ impl CortexM33 {
                     match hint_op {
                         0x0 | 0x1 => 1,       // NOP, YIELD
                         0x2 => self.wfe(bus), // WFE
-                        // FPU × sleep (HLD §B.7): WFI/WFE retain S0-S31 +
-                        // FPSCR and do NOT clear FPCCR.LSPACT.
-                        0x3 => {
-                            // WFI: sleep unless there's an enabled pending IRQ
-                            let core = self.core_id as usize;
-                            let pending = self.atomics.irq_pending_load(core);
-                            if self.ppb.any_pending_enabled(pending) {
-                                1 // pending enabled IRQ → act as NOP
-                            } else {
-                                self.atomics.set_halted(core);
-                                1
-                            }
-                        }
+                        0x3 => self.wfi(),
                         0x4 => {
                             self.atomics.sev_both();
                             1

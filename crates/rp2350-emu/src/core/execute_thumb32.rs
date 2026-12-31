@@ -1081,20 +1081,7 @@ impl CortexM33 {
                 0x00 => 1,             // NOP.W
                 0x01 => 1,             // YIELD.W
                 0x02 => self.wfe(bus), // WFE.W
-                // FPU × sleep (HLD §B.7): WFI/WFE retain S0-S31 + FPSCR
-                // and do NOT clear FPCCR.LSPACT. Resume continues with
-                // pre-sleep FP state intact.
-                0x03 => {
-                    // WFI.W: sleep unless there's an enabled pending IRQ
-                    let core = self.core_id as usize;
-                    let pending = self.atomics.irq_pending_load(core);
-                    if self.ppb.any_pending_enabled(pending) {
-                        1
-                    } else {
-                        self.atomics.set_halted(core);
-                        1
-                    }
-                }
+                0x03 => self.wfi(),    // WFI.W
                 0x04 => {
                     self.atomics.sev_both();
                     1
@@ -1152,7 +1139,7 @@ impl CortexM33 {
         let sysm = (hw1 & 0xFF) as u8;
         let mask = ((hw1 >> 10) & 0x3) as u8;
         let val = self.regs.r[rn];
-        if sysm & 0x80 != 0 && !self.secure {
+        if (sysm & 0x80 != 0 && !self.secure) || (sysm >= 8 && self.regs.unprivileged_thread()) {
             return 1;
         }
 
@@ -1203,7 +1190,7 @@ impl CortexM33 {
                 self.regs.basepri = val & 0xFF;
             }
             // FAULTMASK
-            19 => {
+            19 if val & 1 == 0 || self.execution_priority() >= 0 => {
                 self.regs.faultmask = val & 1;
             }
             // CONTROL — nPRIV, SPSEL; must sync SP around the switch.
@@ -1240,7 +1227,9 @@ impl CortexM33 {
     fn thumb32_mrs(&mut self, hw1: u16) -> u32 {
         let rd = ((hw1 >> 8) & 0xF) as usize;
         let sysm = (hw1 & 0xFF) as u8;
-        if sysm & 0x80 != 0 && !self.secure {
+        if (sysm & 0x80 != 0 && !self.secure)
+            || (sysm >= 8 && sysm != 20 && self.regs.unprivileged_thread())
+        {
             self.regs.r[rd] = 0;
             return 1;
         }

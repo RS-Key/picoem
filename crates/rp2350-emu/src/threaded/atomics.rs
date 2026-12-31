@@ -35,6 +35,7 @@ pub struct CoreAtomics {
     /// [`Self::take_irq_pending`] (`swap(0, AcqRel)`); the non-zero
     /// return replaces the old `irq_pending_dirty` flag.
     pub irq_pending: [AtomicU64; 2],
+    pub(crate) nmi: [std::sync::Arc<crate::nmi::NmiInput>; 2],
     /// Per-core RCP salt value (CP7 coprocessor, Phase 7 Stage E).
     pub rcp_salt: [AtomicU32; 2],
     /// Per-core RCP salt validity flag.
@@ -62,6 +63,7 @@ impl Default for CoreAtomics {
             wfe_waiting: [AtomicBool::new(false), AtomicBool::new(false)],
             event_flag: [AtomicBool::new(false), AtomicBool::new(false)],
             irq_pending: [AtomicU64::new(0), AtomicU64::new(0)],
+            nmi: Default::default(),
             rcp_salt: [AtomicU32::new(0), AtomicU32::new(0)],
             rcp_salt_valid: [AtomicBool::new(false), AtomicBool::new(false)],
             rcp_rand: [AtomicU32::new(0), AtomicU32::new(0)],
@@ -79,6 +81,7 @@ impl CoreAtomics {
     #[inline]
     pub fn assert_irq(&self, core: usize, irq: u32) {
         if core < 2 && irq < 64 {
+            self.nmi[core].pulse(1u64 << irq);
             self.irq_pending[core].fetch_or(1u64 << irq, Ordering::Release);
         }
     }
@@ -88,6 +91,8 @@ impl CoreAtomics {
     pub fn assert_irq_shared(&self, irq: u32) {
         if irq < 64 {
             let bit = 1u64 << irq;
+            self.nmi[0].pulse(bit);
+            self.nmi[1].pulse(bit);
             self.irq_pending[0].fetch_or(bit, Ordering::Release);
             self.irq_pending[1].fetch_or(bit, Ordering::Release);
         }
@@ -298,6 +303,7 @@ impl CoreAtomics {
             self.wfe_waiting[c].store(false, Ordering::Release);
             self.event_flag[c].store(false, Ordering::Release);
             self.irq_pending[c].store(0, Ordering::Release);
+            self.nmi[c].reset();
             self.rcp_salt[c].store(0, Ordering::Release);
             self.rcp_salt_valid[c].store(false, Ordering::Release);
             self.rcp_rand[c].store(0, Ordering::Release);

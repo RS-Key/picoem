@@ -787,38 +787,15 @@ fn core_worker_body(
     for _ in 0..n {
         target = target.wrapping_add(step_q as u64);
 
-        // WFE wake: consume the event_flag and clear wfe_waiting so the
-        // step loop resumes execution. WFI wake is Phase 5. Pairs with
-        // `CoreAtomics::sev_both`'s `Release` store on the SEV caller
-        // side via `event_flag_consume`'s `AcqRel` swap.
-        if shared.atomics.is_wfe_waiting(idx) && shared.atomics.event_flag_consume(idx) {
-            shared.atomics.clear_wfe_waiting(idx);
-        }
-
-        // Merge coordinator-/peer-asserted IRQs into this core's NVIC.
-        // `take_irq_pending` is an `AcqRel` swap-to-zero — the non-zero
-        // return is the consume-and-merge trigger (LLD V7 §2).
-        let pending = shared.atomics.take_irq_pending(idx) | shared.sio_irq_pending(idx);
+        let sio = shared.sio_irq_pending(idx);
+        shared.atomics.nmi[idx].sample_sio(sio);
+        let pending = shared.atomics.take_irq_pending(idx) | sio;
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
         }
+        core.wake_for_interrupt_or_event();
 
-        // Hoist the cross-thread atomic loads out of the inner hot path.
-        // `is_halted` only changes when a peer worker calls `set_halted`,
-        // and `is_wfe_waiting` is written *by the core itself* when it
-        // executes a WFE instruction — so the inner loop only needs to
-        // re-check the WFE flag *after* each step, and `is_halted` can
-        // be sampled once per quantum. Peer-driven halts now land one
-        // quantum late; that matches the existing IRQ-delivery latency
-        // ceiling documented in HLD §5.2 (2× step_quantum).
-        //
-        // `step_no_atomics` skips the redundant per-step WFE / halt /
-        // irq_pending atomic loads inside `CortexM33::step` — the worker
-        // already handled those at the top of the quantum. On single-
-        // core workloads the coord-written `irq_pending` line bounces
-        // into core 0's cache on every step otherwise, tripling the
-        // per-instruction cost.
-        if !shared.atomics.is_halted(idx) {
+        if !core.is_halted() && !core.is_wfe_waiting() {
             while core.cycles() < target {
                 core.ppb.update_latest_cycles(core.cycles());
                 core.step_no_atomics(&mut bus);
@@ -829,7 +806,7 @@ fn core_worker_body(
                     core.invalidate_decode_cache_entries(&bus.pending_cache_invalidations);
                     bus.pending_cache_invalidations.clear();
                 }
-                if shared.atomics.is_wfe_waiting(idx) {
+                if core.is_halted() || core.is_wfe_waiting() {
                     break;
                 }
             }

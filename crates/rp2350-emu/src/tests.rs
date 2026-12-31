@@ -10103,6 +10103,53 @@ fn wfi_halts_when_pending_but_disabled_irq() {
 }
 
 #[test]
+fn wfi_local_wake_preserves_a_pending_request_and_respects_enable() {
+    let mut emu = Emulator::new(Config::default());
+    emu.core_mut(0).halt();
+    emu.core_mut(0).regs.primask = 1;
+    emu.core_mut(0).ppb.nvic_ispr[1].store(1 << 15, Ordering::Relaxed);
+    emu.wake_checks();
+    assert!(emu.core_mut(0).is_halted());
+    emu.core_mut(0).ppb.nvic_iser[1].store(1 << 15, Ordering::Relaxed);
+    emu.wake_checks();
+    assert!(!emu.core_mut(0).is_halted());
+    assert_eq!(
+        emu.core_mut(0).ppb.nvic_ispr[1].load(Ordering::Relaxed),
+        1 << 15
+    );
+}
+
+#[test]
+fn wfi_checks_pending_system_exceptions_without_consuming_them() {
+    use crate::bus::ppb::{ICSR_NMIPENDSET, ICSR_PENDSTSET, ICSR_PENDSVSET};
+    for request in [ICSR_PENDSTSET, ICSR_PENDSVSET, ICSR_NMIPENDSET] {
+        let mut emu = Emulator::new(Config::default());
+        let core = emu.core_mut(0);
+        core.halt();
+        core.regs.primask = 1;
+        core.regs.faultmask = 1;
+        core.ppb.icsr |= request;
+        emu.wake_checks();
+        assert_eq!(emu.core_mut(0).is_halted(), request != ICSR_NMIPENDSET);
+        emu.core_mut(0).regs.faultmask = 0;
+        emu.wake_checks();
+        assert!(!emu.core_mut(0).is_halted());
+        assert_eq!(emu.core_mut(0).ppb.icsr & request, request);
+    }
+}
+
+#[test]
+fn wfi_respects_basepri_even_with_a_peripheral_request() {
+    let (mut core, mut bus) = core_and_bus();
+    core.regs.basepri = 0x80;
+    core.ppb.nvic_ipr[0] = 0x80;
+    core.ppb.nvic_iser[0].store(1, Ordering::Relaxed);
+    bus.atomics.irq_pending[0].store(1, Ordering::Relaxed);
+    core.execute_one_with_bus(0xBF30, &mut bus);
+    assert!(core.is_halted());
+}
+
+#[test]
 fn wfi_wake_on_irq_assert() {
     let mut emu = crate::Emulator::new(crate::Config::default());
     emu.load_flash(&[]);
@@ -10630,12 +10677,55 @@ fn glitch_detector_arm_resets_to_arm_value_no_on_warm_reset() {
 //   AON_MATCH_LO/HI  → ALARM_TIME_15TO0..63TO48 (value 100 fits in the
 //                      low 16-bit lane, written at 0x84)
 //   MATCH_EN         → TIMER.ALARM_ENAB (bit 4)
-//
-// POWMAN is held-at-reset at bootrom exit per the RESETS_POST_BOOTROM
-// mask; firmware must release `RESET_POWMAN = 17` via RESETS_RESET_CLR
-// before any MMIO. The silicon scenario `powman_match_irq_timer_line_45`
-// in `isr_scenarios.rs::SCENARIOS` runs the same recipe against live
-// RP2354 silicon.
+
+#[test]
+fn powman_access_is_independent_of_sha256_reset() {
+    use crate::peripherals::powman::POWMAN_BASE;
+    let mut bus = crate::Bus::new();
+    let sha = crate::peripherals::sha256::SHA256_BASE;
+    assert!(bus.is_held_in_reset_base(sha));
+    bus.write32(0x4002_3000, 1 << 17, 0);
+    assert!(!bus.is_held_in_reset_base(sha));
+    let scratch = POWMAN_BASE + 0xb0;
+    for (alias, value) in [(0x2000, 1), (0x3000, 2), (0x2000, 3)] {
+        bus.write32(0x4002_0000 | alias, 1 << 17, 0);
+        bus.write32(scratch, value, 0);
+        assert_eq!(bus.read32(scratch, 0), value);
+    }
+}
+
+#[test]
+fn powman_bootdis_next_is_sticky_and_now_is_write_one_to_clear() {
+    use crate::peripherals::powman::{POWMAN_BASE, POWMAN_PASSWORD};
+    let mut bus = crate::Bus::new();
+    let reg = POWMAN_BASE + 0xa8;
+    assert_eq!(bus.read32(reg, 0), 0);
+    bus.write32(reg, POWMAN_PASSWORD | 1, 0);
+    assert_eq!(bus.read32(reg, 0), 0);
+    bus.write32(reg, 2, 0);
+    assert_eq!(bus.read32(reg, 0), 0);
+    assert_eq!(bus.read32(POWMAN_BASE, 0) & 1, 1);
+    bus.write32(reg, POWMAN_PASSWORD | 2, 0);
+    for value in [0, 1, 0xffff] {
+        bus.write32(reg, POWMAN_PASSWORD | value, 0);
+        assert_eq!(bus.read32(reg, 0), 2);
+    }
+}
+
+#[test]
+fn powman_bootdis_latches_only_on_the_explicit_psm_event() {
+    use crate::peripherals::powman::{POWMAN_BASE, POWMAN_PASSWORD};
+    let mut bus = crate::Bus::new();
+    let reg = POWMAN_BASE + 0xa8;
+    for (before, after) in [(0, 0), (2, 1), (1, 1), (3, 1)] {
+        bus.write32(reg, POWMAN_PASSWORD | (before & 2), 0);
+        assert_eq!(bus.read32(reg, 0), before);
+        bus.latch_bootdis_on_psm_reset();
+        assert_eq!(bus.read32(reg, 0), after);
+    }
+    bus.write32(reg, POWMAN_PASSWORD | 3, 0);
+    assert_eq!(bus.read32(reg, 0), 2);
+}
 
 #[test]
 fn powman_count_advances_at_expected_rate() {
@@ -10644,9 +10734,6 @@ fn powman_count_advances_at_expected_rate() {
     };
 
     let mut emu = Emulator::new(Config::default());
-    // Release POWMAN from reset via the CLR alias (+0x3000).
-    let resets_clr = 0x4002_0000 | 0x3000;
-    emu.bus.write32(resets_clr, 1u32 << 17, 0); // RESET_POWMAN
     // Set TIMER.RUN so COUNT advances. POWMAN password in bits [31:16]
     // — V13 Stage 1 enforces the password on every password-gated write.
     emu.bus
@@ -10674,7 +10761,6 @@ fn powman_match_pends_nvic_line_45() {
     // ISPR1 directly without any chance of exception dispatch. PRIMASK
     // is irrelevant here (it only gates dispatch, not latching), so we
     // don't bother setting it.
-    emu.bus.write32(0x4002_3000, 1u32 << 17, 0); // RESETS_CLR, RESET_POWMAN
 
     // V12 §3.2: emulator now mirrors silicon's INTE gating — the NVIC
     // line raise is conditional on `INTE.TIMER`. Enable it BEFORE
@@ -10732,7 +10818,6 @@ fn powman_match_enters_emulator_handler() {
     };
 
     let mut emu = Emulator::new(Config::default());
-    emu.bus.write32(0x4002_3000, 1u32 << 17, 0); // release POWMAN
 
     // Build a 64-slot vector table in SRAM so slot 16+45 = 61 is
     // addressable. Per HLD §3.2 the test MUST write VTOR to point at
@@ -10834,9 +10919,6 @@ fn powman_state_resets_on_emulator_reset() {
     };
 
     let mut emu = Emulator::new(Config::default());
-    // Release POWMAN from reset so writes reach the peripheral.
-    emu.bus.write32(0x4002_3000, 1u32 << 17, 0);
-
     // Seed non-default state: COUNT=1000 via SET_TIME_*, MATCH=100,
     // TIMER = RUN | ALARM_ENAB. Password in [31:16] on every write.
     emu.bus.write32(
@@ -10872,11 +10954,6 @@ fn powman_state_resets_on_emulator_reset() {
 
     // Warm reset — POWMAN state should zero out.
     emu.reset();
-    // After reset, POWMAN is held-at-reset again (see RESETS_POST_BOOTROM
-    // in lib.rs), so re-release before reading to get meaningful
-    // observations.
-    emu.bus.write32(0x4002_3000, 1u32 << 17, 0);
-
     assert_eq!(
         emu.bus.read32(POWMAN_BASE + READ_TIME_LOWER_OFFSET, 0),
         0,
@@ -10907,11 +10984,6 @@ fn powman_archsel_non_arm_write_fires_tripwire_once() {
     use crate::peripherals::powman::{ARCHSEL_OFFSET, POWMAN_BASE};
 
     let mut emu = Emulator::new(Config::default());
-    // Release POWMAN from reset so the ARCHSEL write reaches the
-    // peripheral (the Bus-level RESETS guard would otherwise swallow
-    // the write and no event would fire).
-    emu.bus.write32(0x4002_3000, 1u32 << 17, 0);
-
     emu.bus.write32(POWMAN_BASE + ARCHSEL_OFFSET, 1, 0); // non-Arm
     emu.bus.write32(POWMAN_BASE + ARCHSEL_OFFSET, 2, 0); // still non-Arm
     assert_eq!(emu.bus.read32(POWMAN_BASE + ARCHSEL_OFFSET, 0), 2);
@@ -11477,44 +11549,26 @@ mod stage1_execute_coverage {
 
     // ---- CPS / PRIMASK / FAULTMASK ----
 
-    // line 662: CPS affect_i branch (bit 0 set). CPSIE I (im=0, affect I).
     #[test]
-    fn cpsie_i_clears_primask() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.primask = 1;
-        // CPSIE I: bit 4 = 0 (enable → im=0), bit 0 = 1.
-        // Base 0xB660 | 0x01 = 0xB661
-        c.execute_one(0xB661);
-        assert_eq!(c.regs.primask, 0, "CPSIE clears PRIMASK");
-    }
-
-    #[test]
-    fn cpsid_i_sets_primask() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.primask = 0;
-        // CPSID I: bit 4 = 1 (im=1), bit 0 = 1.
-        // Base 0xB660 | 0x10 | 0x01 = 0xB671
-        c.execute_one(0xB671);
-        assert_eq!(c.regs.primask, 1);
-    }
-
-    // line 665: CPS affect_f branch (bit 1 set). CPSIE F / CPSID F.
-    #[test]
-    fn cpsie_f_clears_faultmask() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.faultmask = 1;
-        // CPSIE F: bit 4 = 0, bit 1 = 1. 0xB660 | 0x02 = 0xB662
-        c.execute_one(0xB662);
-        assert_eq!(c.regs.faultmask, 0);
-    }
-
-    #[test]
-    fn cpsid_f_sets_faultmask() {
-        let mut c = CortexM33::for_test(0);
-        c.regs.faultmask = 0;
-        // CPSID F: bit 4 = 1, bit 1 = 1. 0xB660 | 0x10 | 0x02 = 0xB672
-        c.execute_one(0xB672);
-        assert_eq!(c.regs.faultmask, 1);
+    fn cps_selects_the_assembled_mask_and_leaves_the_other_unchanged() {
+        // Arm GNU as -mcpu=cortex-m33 -mthumb: cpsid / cpsie i, f, if.
+        for (disable, enable, i, f) in [
+            (0xB672, 0xB662, 1, 0),
+            (0xB671, 0xB661, 0, 1),
+            (0xB673, 0xB663, 1, 1),
+        ] {
+            let mut c = CortexM33::for_test(0);
+            c.execute_one(disable);
+            assert_eq!((c.regs.primask, c.regs.faultmask), (i, f), "{disable:#x}");
+            c.regs.primask = 1;
+            c.regs.faultmask = 1;
+            c.execute_one(enable);
+            assert_eq!(
+                (c.regs.primask, c.regs.faultmask),
+                (1 - i, 1 - f),
+                "{enable:#x}"
+            );
+        }
     }
 
     // CPS with neither bit set — hits both `if` false arms.
@@ -13242,7 +13296,7 @@ mod stage1_decode_coverage {
 mod stage2_bus_coverage {
     use crate::Bus;
     use crate::bus::{
-        self, RESET_ADC, RESET_DMA, RESET_I2C0, RESET_I2C1, RESET_POWMAN, RESET_PWM, RESET_SPI0,
+        self, RESET_ADC, RESET_DMA, RESET_I2C0, RESET_I2C1, RESET_PWM, RESET_SHA256, RESET_SPI0,
         RESET_SPI1, RESET_TIMER0, RESET_TIMER1, RESET_UART0, RESET_UART1, RESETS_POST_BOOTROM,
         canon_oracle_addr,
     };
@@ -13853,7 +13907,7 @@ mod stage2_bus_coverage {
     fn trng_sha_powman_subword_narrow_paths() {
         use crate::peripherals::{powman, sha256, trng};
         let mut bus = Bus::new();
-        bus.write32(RESETS_CLR, 1 << RESET_POWMAN, 0);
+        bus.write32(RESETS_CLR, 1 << RESET_SHA256, 0);
         // TRNG / SHA / POWMAN bases: byte/half with alias 0 AND alias 2.
         for base in [trng::TRNG_BASE, sha256::SHA256_BASE, powman::POWMAN_BASE] {
             bus.write8(base, 0x01, 0);
@@ -13956,7 +14010,7 @@ mod stage2_bus_coverage {
     fn tick_peripherals_advances_released_peripherals_only() {
         let mut bus = Bus::new();
         // After default construction many peripherals are held. Release all
-        // Phase 2 + TIMER + POWMAN so every `if !is_held_in_reset_bit` arm
+        // Phase 2 + TIMER so every `if !is_held_in_reset_bit` arm
         // takes the True path at least once.
         let release_mask = (1u32 << RESET_TIMER0)
             | (1u32 << RESET_TIMER1)
@@ -13968,8 +14022,7 @@ mod stage2_bus_coverage {
             | (1u32 << RESET_I2C1)
             | (1u32 << RESET_ADC)
             | (1u32 << RESET_PWM)
-            | (1u32 << RESET_DMA)
-            | (1u32 << RESET_POWMAN);
+            | (1u32 << RESET_DMA);
         bus.write32(RESETS_CLR, release_mask, 0);
         bus.tick_peripherals(1);
         // Now put them all back into reset and tick again: every gate
@@ -14399,7 +14452,7 @@ mod stage2_bus_coverage {
         // Release I2C1 / UART1 / SPI1 so their arms run.
         bus.write32(
             RESETS_CLR,
-            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_POWMAN),
+            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_SHA256),
             0,
         );
         // SYSINFO.
@@ -14459,7 +14512,7 @@ mod stage2_bus_coverage {
         let mut bus = Bus::new();
         bus.write32(
             RESETS_CLR,
-            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_POWMAN),
+            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_SHA256),
             0,
         );
         let _ = bus.read16(0x4000_0000, 0);
@@ -14504,7 +14557,7 @@ mod stage2_bus_coverage {
         let mut bus = Bus::new();
         bus.write32(
             RESETS_CLR,
-            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_POWMAN),
+            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_SHA256),
             0,
         );
         let _ = bus.read32(crate::dma::DMA_BASE, 0);
@@ -14518,7 +14571,7 @@ mod stage2_bus_coverage {
         let mut bus = Bus::new();
         bus.write32(
             RESETS_CLR,
-            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_POWMAN),
+            (1 << RESET_UART1) | (1 << RESET_SPI1) | (1 << RESET_I2C1) | (1 << RESET_SHA256),
             0,
         );
         // SYSINFO / RESETS / CLOCKS / XOSC / ROSC / PLL_SYS / PLL_USB / QMI.
@@ -14579,7 +14632,6 @@ mod stage2_bus_coverage {
     #[test]
     fn powman_write32_raises_irq_mask() {
         let mut bus = Bus::new();
-        bus.write32(RESETS_CLR, 1 << RESET_POWMAN, 0);
         // Any POWMAN write — exercise arm; mask may be 0.
         bus.write32(crate::peripherals::powman::POWMAN_BASE + 0x004, 0, 0);
     }
@@ -14695,7 +14747,7 @@ mod stage2_bus_coverage {
     fn word_writes_through_remaining_peripheral_arms() {
         use crate::peripherals::{otp, sha256, trng};
         let mut bus = Bus::new();
-        bus.write32(RESETS_CLR, 1 << RESET_POWMAN, 0);
+        bus.write32(RESETS_CLR, 1 << RESET_SHA256, 0);
         // OTP write32 — OR-only fuse.
         bus.write32(otp::OTP_DATA_BASE, 0x12345678, 0);
         // TRNG / SHA256.
@@ -22512,24 +22564,40 @@ mod stage8_workerbus_smoke {
     }
 
     #[test]
-    fn wide_misc_cpsie_cpsid() {
-        // Note: the emulator's CPS dispatch treats bit 0 of the opcode as
-        // the "I" (PRIMASK) select (see `execute.rs:660`). The ARMv7-M
-        // architectural encoding uses bit 1 for I; we follow the emulator
-        // convention here so the test exercises the dispatch path.
+    fn worker_steps_cpsie_cpsid() {
         let (mut c, mut bus) = core_and_worker_bus();
-        // CPSID with bit 0 set (emulator's "I" bit) and im=1:
-        // 0xB671 = 1011_0110_0111_0001
-        narrow_at(&mut bus, 0x2000_3400, 0xB671);
+        narrow_at(&mut bus, 0x2000_3400, 0xB672); // cpsid i
+        narrow_at(&mut bus, 0x2000_3402, 0xB662); // cpsie i
         c.regs.set_pc(0x2000_3400);
         c.step_no_atomics(&mut bus);
-        assert_eq!(c.regs.primask, 1);
-
-        // CPSIE: im=0, bit 0 set → clear PRIMASK. 0xB661.
-        narrow_at(&mut bus, 0x2000_3410, 0xB661);
-        c.regs.set_pc(0x2000_3410);
+        assert_eq!((c.regs.primask, c.regs.faultmask), (1, 0));
         c.step_no_atomics(&mut bus);
-        assert_eq!(c.regs.primask, 0);
+        assert_eq!((c.regs.primask, c.regs.faultmask), (0, 0));
+    }
+
+    #[test]
+    fn wfi_keeps_local_irqs_pending_while_primask_blocks_dispatch() {
+        for wide in [false, true] {
+            for irq in [0, 47] {
+                let (mut c, mut bus) = core_and_worker_bus();
+                let pc = 0x2000_3400;
+                if wide {
+                    wide_at(&mut bus, pc, 0xF3AF, 0x8003);
+                } else {
+                    narrow_at(&mut bus, pc, 0xBF30);
+                }
+                c.regs.set_pc(pc);
+                c.regs.primask = 1;
+                let bit = 1 << (irq % 32);
+                c.ppb.nvic_iser[irq / 32].store(bit, Ordering::Relaxed);
+                c.ppb.nvic_ispr[irq / 32].store(bit, Ordering::Relaxed);
+                c.step_no_atomics(&mut bus);
+                assert!(!c.is_halted(), "wide={wide}, irq={irq}");
+                assert_eq!(c.regs.ipsr(), 0);
+                assert_eq!(c.regs.pc(), pc + if wide { 4 } else { 2 });
+                assert_eq!(c.ppb.nvic_ispr[irq / 32].load(Ordering::Relaxed), bit);
+            }
+        }
     }
 
     // =================================================================
@@ -26254,12 +26322,11 @@ mod stage3_bus_residue {
         bus.write32(WATCHDOG_BASE + APB_XOR_OFFSET, 0x0, 0);
     }
 
-    /// TRNG / SHA256 / POWMAN alias writes — the latter two need their
-    /// reset bits cleared first.
+    /// TRNG / SHA256 / POWMAN alias writes after releasing SHA256.
     #[test]
     fn trng_sha256_powman_alias_round_trip() {
         let mut bus = Bus::new();
-        // TRNG / SHA256 are released post-bootrom — no reset-clear required.
+        bus.write32(0x4002_3000, 1 << crate::bus::RESET_SHA256, 0);
         // TRNG alias paths.
         bus.write32(TRNG_BASE + APB_SET_OFFSET, 0x0, 0);
         bus.write32(TRNG_BASE + APB_XOR_OFFSET, 0x0, 0);
@@ -28357,14 +28424,13 @@ mod stage3_timer_misc_residue {
         assert_eq!(wd.read32(0x08), 0);
     }
 
-    /// REASON write via alias 2 (BITSET) lands in the alias_rmw branch.
     #[test]
-    fn watchdog_reason_write_alias_bitset_roundtrip() {
+    fn watchdog_reason_is_read_only() {
         let mut wd = new_watchdog();
-        let _ = wd.write32(0x08, 0x3, 2); // BITSET → reason = 0x3
-        assert_eq!(wd.read32(0x08), 0x3);
-        let _ = wd.write32(0x08, 0x1, 3); // BITCLR
-        assert_eq!(wd.read32(0x08), 0x2);
+        for alias in 0..4 {
+            let _ = wd.write32(0x08, 3, alias);
+            assert_eq!(wd.read32(0x08), 0);
+        }
     }
 
     /// Default-arm write (offset outside CTRL/LOAD/REASON/SCRATCH) is a
@@ -30689,11 +30755,7 @@ mod stage4_lib_residue_v2 {
 
     // ------------------- wake_checks: Arm WFI wake on enabled IRQ (line 1159) -------------------
 
-    /// Drives the true arm of the inner Arm wake-check predicate
-    /// `pending != 0 && arm[i].ppb.any_pending_enabled(pending)` (line
-    /// 1159). Calling `wake_checks` directly bypasses
-    /// `step_pair_arm`'s `take_irq_pending` consumption, leaving the
-    /// bus-side mask non-zero at the wake-check point.
+    /// Pending bus IRQs can wake WFI before the next ISPR merge.
     #[test]
     fn wake_checks_arm_unparks_on_enabled_pending_irq() {
         let mut emu = Emulator::new(Config::default());
@@ -35490,4 +35552,22 @@ fn resets_narrow_writes_widen_to_32_bit() {
     bus.write32(0x4002_0000, 0x0000_0000, 0);
     bus.write16(0x4002_2002, 0xABCD, 0);
     assert_eq!(bus.read32(0x4002_0000, 0), 0xABCD_0000);
+}
+
+#[test]
+fn sha256_reset_drops_partial_state() {
+    use crate::peripherals::sha256::SHA256_BASE;
+    let mut bus = Bus::new();
+    let reset = 1 << 17;
+    bus.write32(0x4002_3000, reset, 0);
+    let initial = bus.read32(SHA256_BASE, 0);
+    bus.write32(SHA256_BASE, 1, 0);
+    for _ in 0..16 {
+        bus.write32(SHA256_BASE + 4, 42, 0);
+    }
+    assert_ne!(bus.read32(SHA256_BASE, 0), initial);
+    bus.write32(0x4002_2000, reset, 0);
+    assert_eq!(bus.read32(SHA256_BASE, 0), 0);
+    bus.write32(0x4002_3000, reset, 0);
+    assert_eq!(bus.read32(SHA256_BASE, 0), initial);
 }

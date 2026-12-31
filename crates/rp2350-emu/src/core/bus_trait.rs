@@ -39,6 +39,16 @@ use std::sync::Arc;
 use crate::threaded::CoreAtomics;
 
 pub trait CoreBus {
+    fn observe(
+        &mut self,
+        _id: u8,
+        _kind: crate::observe::Kind,
+        _address: u32,
+        _bytes: u32,
+        _secure: bool,
+    ) {
+    }
+
     fn begin_access(
         &mut self,
         addr: u32,

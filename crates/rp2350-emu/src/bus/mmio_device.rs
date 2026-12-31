@@ -66,6 +66,14 @@ use crate::memory::Memory;
 /// [`Bus::mmio_device`] / [`Bus::mmio_device_mut`]; `Send` keeps `Bus`
 /// movable across threads like every other field.
 pub trait MmioDevice: Any + Send {
+    /// Opt in to RESETS assertion and read/write gating for one reset line.
+    fn reset_bit(&self) -> Option<u8> {
+        None
+    }
+
+    /// Called on the rising edge of the selected reset line.
+    fn assert_reset(&mut self) {}
+
     /// Read `size` (1, 2 or 4) bytes at `offset`; the result is
     /// right-aligned. Bits above `size` are discarded.
     fn read(&mut self, offset: u32, size: u8, ctx: &mut MmioCtx) -> u32;
@@ -84,6 +92,8 @@ pub trait MmioDevice: Any + Send {
 /// Per-call context handed to an [`MmioDevice`].
 #[derive(Debug, Default)]
 pub struct MmioCtx<'a> {
+    /// True if the current access uses the Non-secure bus view.
+    pub nonsecure: bool,
     /// Bus master that issued the access (core 0 / 1); 0 inside
     /// [`MmioDevice::tick`].
     pub core: u8,
@@ -107,6 +117,7 @@ pub struct MmioCtx<'a> {
 struct FlashPort<'a> {
     memory: &'a mut Memory,
     invalidation_regions: &'a mut u8,
+    observer: Option<&'a mut crate::observe::Observer>,
 }
 
 impl std::fmt::Debug for FlashPort<'_> {
@@ -145,6 +156,9 @@ impl MmioCtx<'_> {
             return 0;
         };
         let n = f.memory.xip_write(offset, data);
+        if let Some(observer) = &mut f.observer {
+            observer.flash(offset, n);
+        }
         *f.invalidation_regions |= invalidation_regions::XIP;
         n
     }
@@ -299,6 +313,25 @@ impl Bus {
         })
     }
 
+    pub(super) fn reset_mounts(&mut self, asserted: u32) {
+        for mount in &mut self.external_mmio {
+            if mount
+                .device
+                .reset_bit()
+                .is_some_and(|bit| bit < 32 && asserted & (1 << bit) != 0)
+            {
+                mount.device.assert_reset();
+            }
+        }
+    }
+
+    fn mount_in_reset(&self, index: usize) -> bool {
+        self.external_mmio[index]
+            .device
+            .reset_bit()
+            .is_some_and(|bit| bit < 32 && self.is_held_in_reset_bit(bit))
+    }
+
     /// Run `f` on mount `index` with a context that carries the flash
     /// port, then raise the IRQs the device asked for and, for a bus
     /// access (`addr` is `Some`), the bus fault it asked for.
@@ -317,6 +350,7 @@ impl Bus {
             ..
         } = self;
         let mut ctx = MmioCtx {
+            nonsecure: !self.accessctrl.contexts[core as usize].secure,
             core,
             cycle,
             sys_clk_hz,
@@ -324,6 +358,7 @@ impl Bus {
             flash: Some(FlashPort {
                 memory,
                 invalidation_regions: pending_invalidation_regions,
+                observer: self.observer.as_deref_mut(),
             }),
             fault: false,
         };
@@ -346,6 +381,9 @@ impl Bus {
         size: u8,
         core: u8,
     ) -> u32 {
+        if self.mount_in_reset(index) {
+            return 0;
+        }
         self.with_mount(index, core, Some(addr), |d, ctx| {
             let v = d.read(offset, size, ctx);
             if ctx.fault { 0 } else { v }
@@ -364,6 +402,9 @@ impl Bus {
         alias: u32,
         core: u8,
     ) {
+        if self.mount_in_reset(index) {
+            return;
+        }
         self.with_mount(index, core, Some(addr), |d, ctx| {
             d.write(offset, value, size, alias, ctx)
         });
@@ -372,6 +413,9 @@ impl Bus {
     /// Quantum-end tick for every mount. Called from `tick_peripherals`.
     pub(crate) fn tick_mmio(&mut self, sys_clks: u32) {
         for i in 0..self.external_mmio.len() {
+            if self.mount_in_reset(i) {
+                continue;
+            }
             self.with_mount(i, 0, None, |d, ctx| d.tick(sys_clks, ctx));
         }
     }

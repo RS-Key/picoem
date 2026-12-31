@@ -25,11 +25,6 @@ use probe_rs::probe::{DebugProbeSelector, list::Lister};
 use probe_rs::{MemoryInterface, Permissions, Session, SessionConfig};
 use std::time::{Duration, Instant};
 
-// RESETS_RESET alias addresses. Base = 0x4002_0000; ALIAS_CLR = +0x3000.
-// `RESET_POWMAN = 17` per pico-sdk `resets.h`.
-const RESETS_RESET_CLR: u64 = 0x4002_3000;
-const RESET_POWMAN_BIT: u32 = 1 << 17;
-
 // POWMAN register map (pico-sdk `powman.h`, pinned commit
 // a1438dff1d38bd9c65dbd693f0e5db4b9ae91779).
 const POWMAN_BASE: u64 = 0x4010_0000;
@@ -120,11 +115,6 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let mut core = session.core(0)?;
     core.reset_and_halt(HALT_TIMEOUT)?;
 
-    // Release POWMAN from reset (RESETS_RESET_CLR = RESET_POWMAN bit).
-    // RESETS is not password-gated; plain write is fine.
-    core.write_word_32(RESETS_RESET_CLR, RESET_POWMAN_BIT)?;
-    println!("Released POWMAN from reset; starting timer.");
-
     // Start POWMAN timer: USE_LPOSC = 1 (bit 8) selects the LPOSC
     // clock source, RUN = 1 (bit 1) starts counting. Password
     // required in bits [31:16]. ALARM_ENAB left clear so COUNT
@@ -163,7 +153,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         println!(
             "  (only {} unique COUNT value(s) observed in {} samples; \
              probe read cadence is slower than the POWMAN tick — \
-             unexpected at default clocks, investigate reset release)",
+             unexpected at default clocks, check the timer clock)",
             pairs.len(),
             SAMPLE_ITERATIONS
         );

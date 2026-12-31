@@ -482,85 +482,57 @@ fn bus_fault_during_lazy_flush_delivers_busfault() {
     assert_eq!(cpu.ppb.bfar, 0xB000_0000, "BFAR points at flush target");
 }
 
-// ===========================================================================
-// Test 7 — EXC_RETURN[4]=0 with no FP context raises UsageFault (HLD §B.9 #7)
-// ===========================================================================
+// The adjacent AN505 control checks all four entry/return combinations.
+// The return descriptor selects the frame size. FPCAR is not a frame tag.
 #[test]
-fn fabricated_fp_exc_return_raises_usage_fault() {
-    let (mut cpu, mut bus) = fixture();
-    // Take a non-FP exception so we enter handler mode with a
-    // well-formed FType=1 EXC_RETURN.
-    cpu.test_enter_exception(11, &mut bus);
-    assert_eq!(cpu.regs.r[14], 0xFFFF_FFF9);
-
-    // Now fabricate an EXC_RETURN that *claims* an FP frame is present,
-    // but no FP activity has occurred since reset (FPCAR=0, LSPACT=0).
-    // The integrity check at exit must reject this.
-    cpu.test_exit_exception(0xFFFF_FFE9, &mut bus);
-
-    // CFSR.UFSR.INVPC (bit 17).
-    assert_ne!(
-        cpu.ppb.cfsr & (1 << 17),
-        0,
-        "CFSR.UFSR.INVPC must be set on bogus FType=0 EXC_RETURN"
-    );
-    assert!(cpu.has_pending_fault(), "UsageFault must be pending");
+fn return_descriptor_selects_frame_and_preserves_an_outer_reservation() {
+    for active in [false, true] {
+        for extended in [false, true] {
+            let (mut cpu, mut bus) = fixture();
+            let top = cpu.regs.msp;
+            if active {
+                let (lo, hi) = enc_vadd(0, 2, 4);
+                cpu.execute_one_wide_with_bus(lo, hi, &mut bus);
+            }
+            cpu.test_enter_exception(11, &mut bus);
+            let ret = cpu.regs.lr();
+            let reserved = cpu.ppb.fpcar;
+            assert_eq!(ret & 0x10 == 0, active);
+            assert_eq!(cpu.ppb.fpccr & FPCCR_LSPACT != 0, active);
+            let descriptor = if extended { ret & !0x10 } else { ret | 0x10 };
+            assert!(cpu.test_exit_exception(descriptor, &mut bus) > 0);
+            assert!(!cpu.has_pending_fault());
+            assert_eq!(cpu.ppb.cfsr, 0);
+            assert_eq!(cpu.regs.ipsr(), 0);
+            let allocated = if active { 72 } else { 0 };
+            let restored = if extended { 72 } else { 0 };
+            assert_eq!(cpu.regs.msp, top - allocated + restored);
+            assert_eq!(cpu.regs.control & CONTROL_FPCA != 0, extended);
+            assert_eq!(cpu.ppb.fpccr & FPCCR_LSPACT != 0, active && !extended);
+            if active && !extended {
+                assert_eq!(cpu.ppb.fpcar, reserved);
+            }
+        }
+    }
 }
 
-// ===========================================================================
-// Test 7b — FType=1 EXC_RETURN with LSPACT=1 (devil's-advocate coverage)
-//
-// DDI0553 §B3.4.4 ExceptionReturn: EXC_RETURN[4] must match the FP state
-// reserved at entry. If a lazy-stacked entry (FPCA=1 → LSPACT=1, FType=0
-// EXC_RETURN) returns with LR rewritten so bit 4 is set (fabricating
-// FType=1), LSPACT stays dangling in thread mode and the next thread-mode
-// FP op would flush into stale FPCAR memory. The integrity check in
-// exit_exception must fire UsageFault.INVPC rather than silently clear
-// LSPACT (silent clear would mask the handler bug).
-// ===========================================================================
 #[test]
-fn exc_return_ftype1_with_lspact_mismatch() {
-    let (mut cpu, mut bus) = fixture();
-
-    // 1. Thread-mode FP activity to set FPCA=1.
-    let (hw0, hw1) = enc_vadd(0, 2, 4);
-    cpu.regs.s[2] = 1.0;
-    cpu.regs.s[4] = 2.0;
-    cpu.execute_one_wide_with_bus(hw0, hw1, &mut bus);
-    assert_eq!(cpu.regs.control & CONTROL_FPCA, CONTROL_FPCA);
-
-    // 2. Take an exception (lazy mode is default — LSPEN=1 at reset). Entry
-    // reserves the FP region, sets LSPACT, and writes an FType=0
-    // EXC_RETURN into LR.
-    cpu.test_enter_exception(11, &mut bus);
-
-    assert_ne!(cpu.ppb.fpccr & FPCCR_LSPACT, 0, "LSPACT set by lazy entry");
-    assert_eq!(cpu.regs.r[14], 0xFFFF_FFE9, "FType=0 EXC_RETURN on entry");
-
-    // 3. Handler manipulates LR to set bit 4 — fabricating FType=1 on an
-    // entry that actually reserved an FP frame.
-    let fabricated = cpu.regs.r[14] | 0x10;
-    assert_eq!(fabricated, 0xFFFF_FFF9, "fabricated FType=1 EXC_RETURN");
-
-    // 4. Return with the fabricated value.
-    cpu.test_exit_exception(fabricated, &mut bus);
-
-    // 5. UsageFault pending with CFSR.UFSR.INVPC (bit 17) set.
-    assert_ne!(
-        cpu.ppb.cfsr & (1 << 17),
-        0,
-        "CFSR.UFSR.INVPC must be set on FType=1/LSPACT=1 mismatch"
-    );
-    assert!(
-        cpu.has_pending_fault(),
-        "UsageFault must be pending on integrity-check failure"
-    );
-    // LSPACT is retained — the silent-clear alternative would mask the bug.
-    assert_ne!(
-        cpu.ppb.fpccr & FPCCR_LSPACT,
-        0,
-        "LSPACT must NOT be silently cleared by the integrity check"
-    );
+fn invalid_return_encoding_sets_invpc_without_discarding_lazy_fp() {
+    // RP2350 CFSR.UFSR_INVPC is bit 18. Bit 17 is INVSTATE.
+    for active in [false, true] {
+        let (mut cpu, mut bus) = fixture();
+        if active {
+            cpu.regs.control |= CONTROL_FPCA;
+        }
+        cpu.test_enter_exception(11, &mut bus);
+        let frame = (cpu.regs.msp, cpu.ppb.fpcar, cpu.ppb.fpccr);
+        assert_eq!(cpu.test_exit_exception(cpu.regs.lr() | 2, &mut bus), 0);
+        assert!(cpu.has_pending_fault());
+        assert_eq!(cpu.ppb.cfsr, 1 << 18);
+        assert_eq!((cpu.regs.msp, cpu.ppb.fpcar, cpu.ppb.fpccr), frame);
+        cpu.step(&mut bus);
+        assert_eq!(cpu.regs.ipsr(), 6);
+    }
 }
 
 // ===========================================================================

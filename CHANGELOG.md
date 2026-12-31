@@ -14,6 +14,18 @@ public release simply ships those current versions.
 
 ## [Unreleased]
 
+- RP2350 routes NMI through per-core EPPB masks. Arm exception return,
+  privilege masks and nested lazy FP frames have new regression controls.
+- Add explicit reset-domain experiments, read-only watchdog reasons,
+  opt-in mounted reset handling and a serial Arm and DMA event observer.
+  See [reset and observation boundaries](crates/rp2350-emu/RESET.md).
+- RP2350 Arm CPS now selects the assembled interrupt and fault masks.
+  Both WFI encodings and the serial scheduler check pending NVIC and
+  system exceptions without consuming them.
+- RP2350 RESETS bit 17 gates built-in SHA256. Use `RESET_SHA256` in
+  place of the erroneous `RESET_POWMAN` constant. POWMAN models the
+  BOOTDIS word and exposes its latch transition for explicit PSM resets.
+
 - RP2350 keeps the ROM reboot request and its BOOTSEL flags intact when a timer
   interrupt fires in the same execution step.
 

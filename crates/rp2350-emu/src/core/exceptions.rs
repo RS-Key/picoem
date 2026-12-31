@@ -278,6 +278,13 @@ impl CortexM33 {
         } else {
             self.ppb.ns.vtor
         };
+        bus.observe(
+            self.core_id,
+            crate::observe::Kind::Vector(exc_num),
+            vtor.wrapping_add((exc_num as u32) * 4),
+            4,
+            self.secure,
+        );
         let vector = self.bus_read32(vtor.wrapping_add((exc_num as u32) * 4), bus);
         self.regs.set_pc(vector & !1);
 
@@ -398,6 +405,15 @@ impl CortexM33 {
             sp = sp.wrapping_add(ADDITIONAL_CONTEXT);
         }
 
+        // Release the departing configurable handler's bank before arbitration.
+        if active_exc >= 4 {
+            if self.secure == handler_secure {
+                self.regs.faultmask = 0;
+            } else {
+                self.regs.faultmask_ns = 0;
+            }
+        }
+
         // Tail-chain speculation (ARMv8-M §B3.4.2).
         //
         // If a pending exception can preempt the post-pop execution
@@ -441,6 +457,13 @@ impl CortexM33 {
         let return_pc = self.bus_read32(sp.wrapping_add(24), bus);
         let return_xpsr = self.bus_read32(sp.wrapping_add(28), bus);
 
+        bus.observe(
+            self.core_id,
+            crate::observe::Kind::Return,
+            return_pc & !1,
+            0,
+            return_secure,
+        );
         self.regs.set_pc(return_pc & !1);
 
         // FP frame restore (HLD §B.6).
@@ -520,8 +543,7 @@ impl CortexM33 {
     fn pick_tail_chain_target(&self) -> Option<u16> {
         let icsr = self.ppb.icsr;
 
-        // NMI: non-maskable, always preempts.
-        if icsr & crate::bus::ppb::ICSR_NMIPENDSET != 0 {
+        if self.regs.ipsr() != 2 && self.ppb.nmi_pending() {
             return Some(2);
         }
 
@@ -571,7 +593,7 @@ impl CortexM33 {
         // `enter_exception`: clear pending for the new exception,
         // set active for external IRQs.
         match new_exc {
-            2 => self.ppb.icsr &= !crate::bus::ppb::ICSR_NMIPENDSET,
+            2 => self.ppb.acknowledge_nmi(),
             14 => self.ppb.icsr &= !crate::bus::ppb::ICSR_PENDSVSET,
             15 => self.ppb.icsr &= !crate::bus::ppb::ICSR_PENDSTSET,
             _ => {
@@ -603,6 +625,13 @@ impl CortexM33 {
         } else {
             self.ppb.ns.vtor
         };
+        bus.observe(
+            self.core_id,
+            crate::observe::Kind::Vector(new_exc),
+            vtor.wrapping_add((new_exc as u32) * 4),
+            4,
+            self.secure,
+        );
         let vector = self.bus_read32(vtor.wrapping_add((new_exc as u32) * 4), bus);
         self.regs.set_pc(vector & !1);
         self.regs.sync_sp_from_banked();
@@ -633,6 +662,10 @@ impl CortexM33 {
     /// The lowest (most restrictive in architectural terms, numerically
     /// smallest) of these wins.
     pub(crate) fn execution_priority(&self) -> i16 {
+        self.priority_with_primask(self.regs.primask | self.regs.primask_ns)
+    }
+
+    fn priority_with_primask(&self, primask: u32) -> i16 {
         // Both security states' masks boost the execution priority; the
         // active set is `regs.x`, the other state's `regs.x_ns`. With
         // AIRCR.PRIS and BFHFNMINS clear (the only values modelled),
@@ -646,7 +679,7 @@ impl CortexM33 {
         let mut prio: i16 = 256;
         if s_faultmask & 1 != 0 {
             prio = -1;
-        } else if (r.primask | r.primask_ns | ns_faultmask) & 1 != 0 {
+        } else if (primask | ns_faultmask) & 1 != 0 {
             prio = 0;
         }
 
@@ -692,12 +725,21 @@ impl CortexM33 {
     /// folded into NVIC_ISPR (`CoreAtomics::irq_pending`). SEVONPEND
     /// (wake on any new pend) is not modelled.
     pub(crate) fn wfe_wakeup_pending(&self, unmerged: u64) -> bool {
-        use crate::bus::ppb::{ICSR_NMIPENDSET, ICSR_PENDSTSET, ICSR_PENDSVSET, NVIC_BIT_WORDS};
+        self.wakeup_pending(unmerged, self.execution_priority())
+    }
+
+    // Armv8-M WFI ignores PRIMASK for wakeup. Dispatch still uses the real masks.
+    pub(crate) fn wfi_wakeup_pending(&self) -> bool {
+        let pending = self.atomics.irq_pending_load(self.core_id as usize);
+        self.wakeup_pending(pending, self.priority_with_primask(0))
+    }
+
+    fn wakeup_pending(&self, unmerged: u64, exec: i16) -> bool {
+        use crate::bus::ppb::{ICSR_PENDSTSET, ICSR_PENDSVSET, NVIC_BIT_WORDS};
         let icsr = self.ppb.icsr;
-        if icsr & ICSR_NMIPENDSET != 0 {
+        if self.regs.ipsr() != 2 && self.ppb.nmi_pending() {
             return true;
         }
-        let exec = self.execution_priority();
         let preempts = |exc: u16| self.ppb.exception_priority(exc) < exec;
         if (icsr & ICSR_PENDSVSET != 0 && preempts(14))
             || (icsr & ICSR_PENDSTSET != 0 && preempts(15))
@@ -706,8 +748,8 @@ impl CortexM33 {
         }
         (0..NVIC_BIT_WORDS).any(|w| {
             let pending =
-                self.ppb.nvic_ispr[w].load(Ordering::Relaxed) | (unmerged >> (32 * w)) as u32;
-            let mut ready = self.ppb.nvic_iser[w].load(Ordering::Relaxed) & pending;
+                self.ppb.nvic_ispr[w].load(Ordering::Acquire) | (unmerged >> (32 * w)) as u32;
+            let mut ready = self.ppb.nvic_iser[w].load(Ordering::Acquire) & pending;
             while ready != 0 {
                 let irq = w as u16 * 32 + ready.trailing_zeros() as u16;
                 if preempts(irq + 16) {
@@ -740,10 +782,9 @@ impl CortexM33 {
     ) -> Option<u32> {
         let icsr = self.ppb.icsr;
 
-        // NMI (exc 2, priority -2): non-maskable, highest fixed priority.
-        // No preempt check — NMI preempts unconditionally per ARMv8-M.
-        if icsr & crate::bus::ppb::ICSR_NMIPENDSET != 0 {
-            self.ppb.icsr &= !crate::bus::ppb::ICSR_NMIPENDSET;
+        // A second asynchronous request stays pending while NMI is active.
+        if self.regs.ipsr() != 2 && self.ppb.nmi_pending() {
+            self.ppb.acknowledge_nmi();
             return Some(self.enter_exception(2, bus));
         }
 
@@ -877,6 +918,9 @@ impl CortexM33 {
             //   * Any other context (Thread mode or a lower-priority handler):
             //     deliver NMI normally.
             Fault::Nmi => {
+                for (id, input) in self.atomics.nmi.iter().enumerate() {
+                    input.rcp_failure(id == usize::from(self.core_id));
+                }
                 let ipsr = self.regs.ipsr();
                 if ipsr == 2 {
                     // NMI-in-NMI — cannot preempt itself. Escalate to HardFault.

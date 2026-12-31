@@ -228,6 +228,10 @@ impl Registers {
         self.ipsr() != 0
     }
 
+    pub(crate) fn unprivileged_thread(&self) -> bool {
+        !self.in_handler_mode() && self.control & 1 != 0
+    }
+
     // --- SP banking helpers ---
 
     /// Returns true if the active SP is PSP (Thread mode + SPSEL=1).
