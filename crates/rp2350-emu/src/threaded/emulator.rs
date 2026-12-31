@@ -223,6 +223,7 @@ impl ThreadedEmulator {
             burst_mode: _,
             active_pc: _,
             mmio_trace_enabled: _,
+            observer: _, // The execution ledger is serial-only.
             mmio_trace_sink: _,
             pending_cache_invalidations: _,
             pending_invalidation_regions: _,
